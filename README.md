@@ -25,6 +25,8 @@ Whether you are running a fully custom Raspberry Pi/BTT CB1 build, or a closed-e
 
 * **Print from the Workbench:** Files already on the printer can be printed from the Creality Cloud app or website. The bridge reads the file's filaments for the app, so multi-colour files can be mapped to CFS slots before printing.
 
+* **Calibrate before printing:** Set `self_test_gcode` (see Optional Settings) and the app's and website's **calibrate** option runs it before the print.
+
 ## ⚙️ Installation
 
 ### Step 1: Add the device in the Creality Cloud app
@@ -112,6 +114,7 @@ Edit these and restart the bridge (`sudo systemctl restart creality_bridge.servi
 | `led_on_gcode` / `led_off_gcode` | `""` (do nothing) | G-code for the app's LED button, e.g. `SET_LED LED=chamber WHITE=1` or `SET_PIN PIN=caselight VALUE=1`. |
 | `auto_clear_seconds` | `8` | Seconds after a print completes or is cancelled before the bridge resets Klipper's print state for the app. `-1` turns auto-clear off. |
 | `auto_clear_errors` | `false` | Also auto-clear Klipper `error` states. |
+| `self_test_gcode` | `""` (option hidden) | G-code run before a cloud print when **calibrate** is ticked (Creality Cloud app/website, or the Cloud Uploader plugin), e.g. `G28\nBED_MESH_CALIBRATE` or your own macro. The bridge waits for it to finish, then starts the print. If your `START_PRINT` loads a saved mesh, it replaces this one: use a macro that fits your start G-code. |
 | `cfs_mode` | `auto` | `auto` shows a Happy Hare MMU to the cloud as CFS slots and applies the slot mapping of multi-colour prints. `off` disables it. |
 | `mqtt_port` / `mqtt_tls` | `1883` / `false` | Creality's broker currently only offers plain MQTT on 1883, so commands and the device token are not encrypted in transit. These exist in case TLS becomes available. |
 
