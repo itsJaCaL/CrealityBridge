@@ -215,6 +215,21 @@ def send_gcode(cmd):
     return moonraker_post("/printer/gcode/script", {"script": cmd})
 
 # --- MULTI-COLOUR (Happy Hare MMU shown to the cloud as a CFS) ---
+_NAMED_COLORS = {"white": "FFFFFF", "black": "000000", "red": "FF0000", "green": "00FF00", "blue": "0000FF",
+                 "yellow": "FFFF00", "orange": "FFA500", "purple": "800080", "pink": "FFC0CB", "grey": "808080",
+                 "gray": "808080", "cyan": "00FFFF", "magenta": "FF00FF", "brown": "8B4513", "silver": "C0C0C0"}
+
+def hh_color(value):
+    """Happy Hare gate colour -> RRGGBB. It may be RRGGBB, RRGGBBAA (alpha last), with or
+    without '#', or a colour name. Returns '' if unknown."""
+    v = str(value or "").strip().lstrip("#").lower()
+    if v in _NAMED_COLORS:
+        return _NAMED_COLORS[v]
+    v = re.sub(r"[^0-9a-f]", "", v)
+    if len(v) == 3:
+        v = "".join(c * 2 for c in v)
+    return v[:6].upper() if len(v) in (6, 8) else ""
+
 def get_mmu_gates():
     """Gates of a Happy Hare MMU as [{gate, loaded, material, color, name, vendor}]; [] if none."""
     if CFS_MODE == "off":
@@ -237,8 +252,8 @@ def get_mmu_gates():
     for g in range(count):
         material = str(at("gate_material", g)).strip()
         status = int(at("gate_status", g, 0) or 0)  # Happy Hare: -1 unknown, 0 empty, 1/2 loaded
-        gates.append({"gate": g, "loaded": bool(material) and status != 0, "material": material,
-                      "color": re.sub(r"[^0-9A-Fa-f]", "", str(at("gate_color", g)))[-6:].upper(),
+        gates.append({"gate": g, "loaded": status > 0, "material": material,
+                      "color": hh_color(at("gate_color", g)),
                       "name": str(at("gate_filament_name", g)).strip(), "vendor": str(at("gate_vendor", g)).strip(),
                       "temp": int(at("gate_temperature", g, 0) or 0), "selected": loaded_now and g == current})
     return gates
