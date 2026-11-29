@@ -283,13 +283,15 @@ def build_cfs_list(gates):
                           "filamentName": g["name"] or g["material"], "vendor": g["vendor"] or "Generic",
                           "percent": 100 if on else 0, "filamentProgress": 1 if on else 0,
                           "state": 1 if on else 0, "rfidState": 1 if on else 0, "rfid": "", "attach": on,
-                          "selected": 1 if g.get("selected") else 0, "editStatus": 0, "remaining_length": 0})
+                          "selected": bool(g.get("selected")), "editStatus": 0, "remaining_length": 0})
         boxes.append({"id": b + 1, "sn": f"MMU-{b + 1}", "type": "MF003", "drierState": 0, "humidity": 0,
                       "cfsTemp": 0, "materialBinStatus": [], "portList": ports})
     # cfsName/type "MF003" = a standard CFS; the phone app needs the model code to draw the boxes.
-    return {"cfsList": boxes, "cfsName": "MF003", "autoRefill": 0, "otherCfs": [],
+    # Types matter: the phone app (Dart) casts strictly, so "selected"/"attach" must be true/false and
+    # "otherCfs" a string (or absent). One wrong type and it drops the whole list and shows its CFS ad.
+    return {"cfsList": boxes, "cfsName": "MF003", "autoRefill": 0,
             "rackFilament": {"cId": "T0A", "filamentType": "", "filamentsColor": "", "attach": False,
-                             "filamentProgress": 0, "state": 0, "rfidState": 0, "selected": 0, "editStatus": 0}}
+                             "filamentProgress": 0, "state": 0, "rfidState": 0, "selected": False, "editStatus": 0}}
 
 def build_slot_info(gates, slot):
     """Reply to {"cId": "T1A"}: the details Creality Print shows for one slot."""
