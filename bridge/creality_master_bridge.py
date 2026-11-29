@@ -33,6 +33,9 @@ MQTT_TLS = bool(CONFIG.get("mqtt_tls", False))
 # Multi-colour: "auto" shows a Happy Hare MMU (ERCF, Tradrack, ...) to Creality Cloud as CFS units of
 # 4 slots each (gate 0 = T1A, gate 4 = T2A, ...) and applies the cloud's slot mapping. "off" disables it.
 CFS_MODE = str(CONFIG.get("cfs_mode", "auto")).lower()
+# Calibrate before printing: G-code run before a cloud print when "calibrate" (enableSelfTest) is ticked in the
+# Creality app/website or the Uploader plugin. Empty = the option is not offered. Example: "G28\nBED_MESH_CALIBRATE"
+SELF_TEST_GCODE = str(CONFIG.get("self_test_gcode", "") or "").strip()
 
 # --- GLOBALS ---
 CURRENT_PRINT_ID = ""
@@ -46,6 +49,11 @@ ACTIVE_LIVESTREAM = 0
 ACTIVE_JWT_TOKEN = JWT_TOKEN
 LAST_LOGGED_STATE = None
 LAST_ATTR_PAYLOAD = ""
+# The cloud sends "enableSelfTest" as its own command just before the print command.
+SELF_TEST = {"on": False, "t": 0}
+# The app, website and Uploader send it within a second of the print, so a short window keeps a tick
+# from carrying over to a later print sent without it. Each print uses it up.
+SELF_TEST_WINDOW = 60
 
 def log(msg):
     print(msg, flush=True)
@@ -205,14 +213,34 @@ def get_local_ip():
     except Exception:
         return "127.0.0.1"
 
-def moonraker_post(endpoint, payload=None):
+def moonraker_post(endpoint, payload=None, timeout=5):
     try:
-        return requests.post(f"{MOONRAKER}{endpoint}", json=payload or {}, timeout=5)
+        return requests.post(f"{MOONRAKER}{endpoint}", json=payload or {}, timeout=timeout)
     except Exception:
         return None
 
 def send_gcode(cmd):
     return moonraker_post("/printer/gcode/script", {"script": cmd})
+
+def take_self_test():
+    """True once if calibrate was ticked for this print (and a calibrate G-code is set)."""
+    wanted = SELF_TEST["on"] and time.time() - SELF_TEST["t"] < SELF_TEST_WINDOW
+    SELF_TEST["on"] = False
+    return bool(wanted and SELF_TEST_GCODE)
+
+def run_self_test():
+    """Run the calibrate G-code and wait for it to finish (Moonraker answers when Klipper is done)."""
+    log(f"[*] Calibrate before print: {SELF_TEST_GCODE!r}")
+    SELF_TEST["running"] = True   # keeps the "starting" state while it runs
+    try:
+        res = moonraker_post("/printer/gcode/script", {"script": SELF_TEST_GCODE}, timeout=3600)
+    finally:
+        SELF_TEST["running"] = False
+    if res is None or res.status_code != 200:
+        log(f"[-] Calibrate G-code failed ({'no answer' if res is None else res.status_code}); printing anyway.")
+        return False
+    log("[+] Calibrate done.")
+    return True
 
 # --- MULTI-COLOUR (Happy Hare MMU shown to the cloud as a CFS) ---
 _NAMED_COLORS = {"white": "FFFFFF", "black": "000000", "red": "FF0000", "green": "00FF00", "blue": "0000FF",
@@ -363,6 +391,19 @@ def gcodes_root():
             return None
     return _GCODES_ROOT["path"]
 
+def local_rel_path(target):
+    """'/local/a.gcode', 'printbox:/local/a.gcode' (newer website) -> 'a.gcode'."""
+    t = re.sub(r"^[a-zA-Z]+:(?=/)", "", str(target or ""))
+    return re.sub(r"^/(local|usb)/?", "", t).lstrip("/")
+
+def local_gcode_path(target):
+    """Absolute path of a printer file inside the gcodes folder, or None."""
+    root = gcodes_root()
+    if not root:
+        return None
+    path = os.path.realpath(os.path.join(root, local_rel_path(target)))
+    return path if path.startswith(os.path.realpath(root) + os.sep) and os.path.isfile(path) else None
+
 def parse_gcode_for_app(target):
     """Reply to the app's queryParseGCode (sent before printing a file): state 2 = done, with the
     slicer's filaments so the app can map them to CFS slots. state 3 = couldn't read it."""
@@ -371,7 +412,7 @@ def parse_gcode_for_app(target):
     if t.startswith("http"):
         return reply                      # cloud file: nothing to read locally, let the app go on
     root = gcodes_root()
-    rel = re.sub(r"^/(local|usb)/?", "", t).lstrip("/")
+    rel = local_rel_path(t)
     path = os.path.realpath(os.path.join(root or "", rel))
     if not root or not path.startswith(os.path.realpath(root) + os.sep) or not os.path.isfile(path):
         reply["state"] = 3
@@ -600,6 +641,17 @@ def on_message(client, userdata, msg):
                     if key == "printId":
                         continue
 
+                    elif key == "enableSelfTest":
+                        try:
+                            on = int(val) == 1
+                        except (TypeError, ValueError):
+                            on = False
+                        SELF_TEST.update(on=on, t=time.time())
+                        if on and not SELF_TEST_GCODE:
+                            log("[*] Calibrate was ticked, but self_test_gcode is not set in config.json.")
+                        LAST_ATTR_PAYLOAD = ""
+                        rpc_reply["enableSelfTest"] = 1 if on else 0
+
                     elif key == "printObjects":
                         objs = get_exclude_objects()
                         rpc_reply["printObjects"] = objs
@@ -666,12 +718,26 @@ def on_message(client, userdata, msg):
                             IS_DOWNLOADING = True
                             DOWNLOAD_LOCK_TIME = time.time()
                             save_state_cache()
-                            
-                            # Force a state clear before starting to ensure Moonraker accepts the command
-                            send_gcode("SDCARD_RESET_FILE")
-                            time.sleep(0.5)
-                            
-                            moonraker_post("/printer/print/start", {"filename": fname})
+
+                            # Slots picked in the app/website for a file already on the printer.
+                            local_cfs = params.get("filamentsList") if str(params.get("enableCfs", 0)) == "1" else None
+                            calibrate = take_self_test()
+
+                            def start_local(fname=fname, local_cfs=local_cfs, calibrate=calibrate, target=val_str):
+                                global DOWNLOAD_LOCK_TIME
+                                # Force a state clear before starting to ensure Moonraker accepts the command
+                                send_gcode("SDCARD_RESET_FILE")
+                                time.sleep(0.5)
+                                if local_cfs and CFS_MODE != "off":
+                                    path = local_gcode_path(target)
+                                    if path:
+                                        apply_cfs_mapping(local_cfs, path)
+                                if calibrate:
+                                    run_self_test()
+                                    DOWNLOAD_LOCK_TIME = time.time()
+                                moonraker_post("/printer/print/start", {"filename": fname})
+                            # Calibrating takes minutes: don't block the MQTT thread.
+                            threading.Thread(target=start_local, daemon=True).start()
                         LAST_ATTR_PAYLOAD = ""
                         client.publish("v1/devices/me/attributes", json.dumps({"opGcodeFile": val_str}))
                         rpc_reply.update({"opGcodeFile": val_str})
@@ -688,9 +754,10 @@ def on_message(client, userdata, msg):
                         client.publish("v1/devices/me/telemetry", json.dumps({"dProgress": 0}))
 
                         cfs_list = params.get("filamentsList") if str(params.get("enableCfs", 0)) == "1" else None
+                        calibrate = take_self_test()
 
-                        def download_and_print(url, cfs_list=cfs_list):
-                            global IS_DOWNLOADING, CURRENT_PRINT_ID
+                        def download_and_print(url, cfs_list=cfs_list, calibrate=calibrate):
+                            global IS_DOWNLOADING, CURRENT_PRINT_ID, DOWNLOAD_LOCK_TIME
                             # Stream to disk next to the bridge (not /tmp, which can be RAM-backed)
                             # so large prints don't have to fit in memory on 1 GB boards.
                             tmp_files = []
@@ -756,7 +823,9 @@ def on_message(client, userdata, msg):
                                 if cfs_list and CFS_MODE != "off":
                                     apply_cfs_mapping(cfs_list, gcode_path)
 
-                                body = StreamingMultipart("file", real_name, gcode_path, {"print": "true"})
+                                # With calibrate ticked: upload, calibrate, then start.
+                                body = StreamingMultipart("file", real_name, gcode_path,
+                                                          {"print": "false" if calibrate else "true"})
                                 up = requests.post(
                                     f"{MOONRAKER}/server/files/upload",
                                     data=body,
@@ -764,6 +833,10 @@ def on_message(client, userdata, msg):
                                     timeout=120
                                 )
                                 up.raise_for_status()
+                                if calibrate:
+                                    run_self_test()
+                                    DOWNLOAD_LOCK_TIME = time.time()
+                                    moonraker_post("/printer/print/start", {"filename": real_name})
                             except Exception as de:
                                 log(f"[-] Download/Upload Error: {redact_url_in(str(de))}")
                                 IS_DOWNLOADING = False
@@ -946,7 +1019,7 @@ def main():
 
                 if is_active_print and IS_DOWNLOADING:
                     IS_DOWNLOADING = False
-                elif IS_DOWNLOADING and (time.time() - DOWNLOAD_LOCK_TIME > 45):
+                elif IS_DOWNLOADING and not SELF_TEST.get("running") and (time.time() - DOWNLOAD_LOCK_TIME > 45):
                     IS_DOWNLOADING = False
 
                 state_code = 0
@@ -1071,6 +1144,9 @@ def main():
                     "video": 1 if VIDEO_ENABLED else 0
                 }
                 attr_payload.update(cfs_presence())
+                if SELF_TEST_GCODE:
+                    # Lets the app/website offer its "calibrate" option for this printer.
+                    attr_payload.update({"withSelfTest": 1, "enableSelfTest": 1 if SELF_TEST["on"] else 0})
                 
                 attr_json = json.dumps(attr_payload)
                 if attr_json != LAST_ATTR_PAYLOAD:
