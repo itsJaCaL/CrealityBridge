@@ -36,6 +36,12 @@ CFS_MODE = str(CONFIG.get("cfs_mode", "auto")).lower()
 # Calibrate before printing: G-code run before a cloud print when "calibrate" (enableSelfTest) is ticked in the
 # Creality app/website or the Uploader plugin. Empty = the option is not offered. Example: "G28\nBED_MESH_CALIBRATE"
 SELF_TEST_GCODE = str(CONFIG.get("self_test_gcode", "") or "").strip()
+# Creality Print / app fan sliders for the case (chamber) and auxiliary fans. {speed} = 0.00-1.00, {pct} = 0-100.
+# Empty = slider does nothing. Example: "SET_FAN_SPEED FAN=chamber_fan SPEED={speed}"
+CASE_FAN_GCODE = str(CONFIG.get("case_fan_gcode", "") or "").strip()
+AUX_FAN_GCODE = str(CONFIG.get("aux_fan_gcode", "") or "").strip()
+# Speed % used for Creality's "Silent" speed mode.
+SILENT_SPEED_PCT = int(CONFIG.get("silent_speed_pct", 50))
 
 # --- GLOBALS ---
 CURRENT_PRINT_ID = ""
@@ -477,7 +483,8 @@ def get_exclude_objects():
             eo = res.json()["result"]["status"].get("exclude_object", {})
             objs = eo.get("objects", [])
             excluded = eo.get("excluded_objects", [])
-            return [{"name": o.get("name", ""), "excluded": o.get("name", "") in excluded} for o in objs]
+            return [{"id": i, "name": o.get("name", ""), "excluded": o.get("name", "") in excluded}
+                    for i, o in enumerate(objs)]
     except Exception:
         pass
     return []
@@ -581,6 +588,212 @@ def import_cloud_device():
         log(f"[-] Cloud Import Exception: {e}")
         return True
 
+class SendCancelled(Exception):
+    pass
+
+
+def download_cloud_gcode(url, tmp_files, on_progress=None, wanted_name="", cancelled=None):
+    """Download a Creality Cloud G-code (gzipped or not) next to the bridge and pick its file name.
+    Returns (gcode_path, file_name). Every temp file made is added to tmp_files for the caller to delete.
+    Streams to disk (not /tmp, which can be RAM-backed) so large prints fit on 1 GB boards."""
+    log(f"[*] Downloading Cloud G-code: {safe_url(url)}")
+    fd, raw_path = tempfile.mkstemp(prefix=".cc_dl_", dir=BASE_DIR)
+    tmp_files.append(raw_path)
+    with os.fdopen(fd, "wb") as out, requests.get(url, stream=True, timeout=60) as r:
+        r.raise_for_status()
+        if not wanted_name:
+            # Cloud files carry their real name (what Creality Print/the plugin called it) here.
+            cd = r.headers.get("Content-Disposition", "")
+            m = re.search(r"filename\*=UTF-8''([^;]+)", cd, re.I) or re.search(r'filename="?([^";]+)"?', cd, re.I)
+            if m:
+                wanted_name = requests.utils.unquote(m.group(1).strip())
+        for chunk in r.iter_content(chunk_size=1024 * 1024):
+            if cancelled and cancelled():
+                raise SendCancelled()
+            out.write(chunk)
+    if on_progress:
+        on_progress(50)
+
+    gcode_path = raw_path
+    with open(raw_path, "rb") as f:
+        is_gzip = f.read(2) == b"\x1f\x8b"
+    if is_gzip:
+        fd, gcode_path = tempfile.mkstemp(prefix=".cc_dl_", dir=BASE_DIR)
+        tmp_files.append(gcode_path)
+        with gzip.open(raw_path, "rb") as src, os.fdopen(fd, "wb") as dst:
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+        os.remove(raw_path)
+        tmp_files.remove(raw_path)
+
+    real_name = os.path.basename(str(wanted_name or "")).strip().replace(" ", "_")
+    if not real_name:
+        with open(gcode_path, "rb") as f:
+            text_data = f.read(32768).decode('utf-8', errors='ignore')
+
+        match = re.search(r';\s*model_name\s*[:=]\s*([^\r\n]+)', text_data, re.IGNORECASE)
+        if match:
+            real_name = match.group(1).strip().replace(" ", "_")
+
+        if not real_name:
+            exc_match = re.search(r'EXCLUDE_OBJECT_DEFINE NAME=([^\s\.]+)', text_data, re.IGNORECASE)
+            if exc_match:
+                real_name = exc_match.group(1).strip()
+
+        if not real_name:
+            obj_match = re.search(r';\s*printing object\s+([^\r\n]+)', text_data, re.IGNORECASE)
+            if obj_match:
+                real_name = obj_match.group(1).split("id:")[0].replace(".stl", "").replace(".STL", "").strip().replace(" ", "_")
+
+    if real_name.lower().endswith(".gz"):
+        real_name = real_name[:-3]
+    if real_name and not real_name.lower().endswith(".gcode"):
+        real_name += ".gcode"
+
+    if not real_name:
+        base_name = safe_url(url).split("/")[-1].replace(".gz", "")
+        real_name = "CC_" + base_name
+        if not real_name.endswith(".gcode"):
+            real_name += ".gcode"
+
+    # The name comes from the file or the sender: keep it a plain filename.
+    real_name = re.sub(r"[^\w.\-]", "_", real_name).lstrip(".") or "CC_print.gcode"
+    if on_progress:
+        on_progress(100)
+    return gcode_path, real_name
+
+
+def free_space_mb():
+    """Free space where Moonraker keeps G-codes, in MB (Creality Print checks it before a Send)."""
+    try:
+        r = requests.get(f"{MOONRAKER}/server/files/directory", params={"path": "gcodes", "extended": "false"}, timeout=5)
+        r.raise_for_status()
+        free = (r.json().get("result") or {}).get("disk_usage", {}).get("free")
+        return round(float(free) / (1024 * 1024), 1) if free is not None else None
+    except Exception:
+        return None
+
+
+def fan_gcode(template, pct):
+    pct = max(0, min(100, int(round(float(pct)))))
+    return template.replace("{pct}", str(pct)).replace("{speed}", f"{pct / 100:.2f}")
+
+
+def delete_printer_file(target):
+    """Creality Print's file delete (deleteLocalFiles): only files inside the gcodes folder, never the
+    one being printed. Returns True when Moonraker deleted it."""
+    path = local_gcode_path(target)
+    root = gcodes_root()
+    if not path or not root:
+        log(f"[-] Not deleting {target!r}: not a file in the printer's gcodes folder.")
+        return False
+    rel = os.path.relpath(path, os.path.realpath(root)).replace(os.sep, "/")
+    try:
+        st = requests.get(f"{MOONRAKER}/printer/objects/query?print_stats", timeout=3).json()
+        ps = st["result"]["status"]["print_stats"]
+        if ps.get("state") in ("printing", "paused") and ps.get("filename") == rel:
+            log(f"[-] Not deleting '{rel}': it is printing right now.")
+            return False
+    except Exception:
+        log(f"[-] Not deleting '{rel}': couldn't check what is printing.")
+        return False
+    try:
+        r = requests.delete(f"{MOONRAKER}/server/files/gcodes/{requests.utils.quote(rel)}", timeout=10)
+        r.raise_for_status()
+        log(f"[+] Deleted '{rel}' (asked by Creality Cloud).")
+        return True
+    except Exception as e:
+        log(f"[-] Delete failed for '{rel}': {e}")
+        return False
+
+
+def total_print_time():
+    """Lifetime print time in seconds, from Moonraker's job history."""
+    try:
+        r = requests.get(f"{MOONRAKER}/server/history/totals", timeout=5)
+        r.raise_for_status()
+        return int(float((r.json().get("result") or {}).get("job_totals", {}).get("total_print_time") or 0))
+    except Exception:
+        return None
+
+
+TIMELAPSE = {"checked": 0, "available": False}
+
+
+def timelapse_available():
+    """True when Moonraker has the moonraker-timelapse component. Checked at most every 10 minutes."""
+    if time.time() - TIMELAPSE["checked"] > 600:
+        TIMELAPSE["checked"] = time.time()
+        try:
+            TIMELAPSE["available"] = requests.get(f"{MOONRAKER}/machine/timelapse/settings", timeout=3).status_code == 200
+        except Exception:
+            TIMELAPSE["available"] = False
+    return TIMELAPSE["available"]
+
+
+def set_timelapse(on):
+    try:
+        r = requests.post(f"{MOONRAKER}/machine/timelapse/settings",
+                          params={"enabled": "true" if on else "false"}, timeout=5)
+        r.raise_for_status()
+        log(f"[*] Timelapse {'on' if on else 'off'} for the next print.")
+        return True
+    except Exception as e:
+        log(f"[-] Timelapse setting failed: {e}")
+        return False
+
+
+def device_features():
+    """What Creality Print may offer for this printer (it reads the "features" attribute)."""
+    return ["printSettings.videoElapse"] if timelapse_available() else []
+
+
+# Last values set from Creality Print / the app, echoed back in the attributes.
+FAN_STATE = {"caseFanPct": 0, "auxiliaryFanPct": 0, "speedMode": 0, "videoElapse": 0}
+
+# "Send" (not "Print") from Creality Print or the Cloud Uploader: {link without query: {state, progress}}.
+# state 1 = working, 2 = done, 3 = failed, the same numbers queryParseGCode replies with.
+SEND_JOBS = {}
+
+
+def save_cloud_gcode(url, wanted_name=""):
+    """Put a Creality Cloud G-code on the printer WITHOUT printing it: the same download as a cloud
+    print, then upload to Moonraker with print=false. Safe while another print is running."""
+    job = SEND_JOBS.setdefault(safe_url(url), {})
+    job.update(state=1, progress=0, t=time.time())
+    tmp_files = []
+    body = None
+    try:
+        gcode_path, real_name = download_cloud_gcode(
+            url, tmp_files, wanted_name=wanted_name, on_progress=lambda p: job.update(progress=min(p, 90)),
+            cancelled=lambda: job.get("cancel"))
+        if job.get("cancel"):
+            raise SendCancelled()
+        log(f"[+] Saving '{real_name}' to the printer (no print)...")
+        body = StreamingMultipart("file", real_name, gcode_path, {"print": "false"})
+        up = requests.post(f"{MOONRAKER}/server/files/upload", data=body,
+                           headers={"Content-Type": body.content_type}, timeout=120)
+        up.raise_for_status()
+        job.update(state=2, progress=100, name=real_name)
+        log(f"[+] Saved '{real_name}' to the printer.")
+    except SendCancelled:
+        job.update(state=3)
+        log("[*] Send cancelled.")
+    except Exception as e:
+        job.update(state=3)
+        log(f"[-] Save to printer failed: {redact_url_in(str(e))}")
+    finally:
+        # Forget jobs older than an hour so the table can't grow forever.
+        for k in [k for k, v in SEND_JOBS.items() if time.time() - v.get("t", 0) > 3600]:
+            SEND_JOBS.pop(k, None)
+        if body is not None:
+            body.close()
+        for p in tmp_files:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+
+
 def on_message(client, userdata, msg):
     global CURRENT_FAN_STATE, CURRENT_LED_STATE, ACTIVE_LIVESTREAM, ACTIVE_JWT_TOKEN
     global CURRENT_PRINT_ID, PRINT_START_TIME, CLOUD_PRINT_URL, IS_DOWNLOADING, DOWNLOAD_LOCK_TIME, LAST_ATTR_PAYLOAD
@@ -629,7 +842,14 @@ def on_message(client, userdata, msg):
                             rpc_reply.update(info)
                             rpc_reply["result"] = info
 
-                if "queryParseGCode" in params:
+                if "queryParseGCode" in params and safe_url(params.get("queryParseGCode")) in SEND_JOBS:
+                    # Progress of a "Send" (download without printing), polled by Creality Print / the plugin.
+                    job = SEND_JOBS[safe_url(params.get("queryParseGCode"))]
+                    parsed = {"state": job.get("state", 1), "progress": job.get("progress", 0),
+                              "url": str(params.get("queryParseGCode"))}
+                    rpc_reply.update(parsed)
+                    rpc_reply["result"] = parsed
+                elif "queryParseGCode" in params:
                     parsed = parse_gcode_for_app(params.get("queryParseGCode"))
                     rpc_reply.update(parsed)
                     rpc_reply["result"] = parsed
@@ -742,6 +962,108 @@ def on_message(client, userdata, msg):
                         client.publish("v1/devices/me/attributes", json.dumps({"opGcodeFile": val_str}))
                         rpc_reply.update({"opGcodeFile": val_str})
 
+                    elif key == "isOnlySend":
+                        continue  # read together with parseGCode
+
+                    elif key == "modelFanPct":
+                        try:
+                            send_gcode(f"M106 S{int(round(max(0, min(100, float(val))) * 2.55))}")
+                        except (TypeError, ValueError):
+                            log(f"[-] Ignoring non-numeric modelFanPct: {val!r}")
+                        LAST_ATTR_PAYLOAD = ""
+                        rpc_reply["modelFanPct"] = val
+
+                    elif key in ("caseFanPct", "auxiliaryFanPct"):
+                        template = CASE_FAN_GCODE if key == "caseFanPct" else AUX_FAN_GCODE
+                        try:
+                            if template:
+                                send_gcode(fan_gcode(template, val))
+                                FAN_STATE[key] = int(round(float(val)))
+                            else:
+                                setting = "case_fan_gcode" if key == "caseFanPct" else "aux_fan_gcode"
+                                log(f"[*] {key} slider used, but {setting} is not set in config.json.")
+                        except (TypeError, ValueError):
+                            log(f"[-] Ignoring non-numeric {key}: {val!r}")
+                        LAST_ATTR_PAYLOAD = ""
+                        rpc_reply[key] = val
+
+                    elif key == "speedMode":
+                        # 0 = custom (setFeedratePct in the same message does the work), 1 = Silent.
+                        if str(val) == "1":
+                            send_gcode(f"M220 S{SILENT_SPEED_PCT}")
+                        FAN_STATE["speedMode"] = 1 if str(val) == "1" else 0
+                        LAST_ATTR_PAYLOAD = ""
+                        rpc_reply["speedMode"] = val
+
+                    elif key == "deleteLocalFiles":
+                        targets = val if isinstance(val, list) else [val]
+                        rpc_reply["deleteLocalFiles"] = [t for t in targets if delete_printer_file(str(t))]
+
+                    elif key == "excludeObjectIds":
+                        ids = val if isinstance(val, list) else [x for x in re.split(r"[,\s]+", str(val)) if x]
+                        objs = get_exclude_objects()
+                        for i in ids:
+                            try:
+                                if int(i) < 0:
+                                    raise IndexError(i)
+                                name = objs[int(i)]["name"]
+                            except (ValueError, IndexError, TypeError):
+                                log(f"[-] Ignoring unknown object id {i!r}")
+                                continue
+                            if SAFE_OBJECT_NAME.fullmatch(name):
+                                send_gcode(f"EXCLUDE_OBJECT NAME={name}")
+                        rpc_reply["excludeObjectIds"] = val
+
+                    elif key == "allPrintTime":
+                        secs = total_print_time()
+                        if secs is not None:
+                            rpc_reply["allPrintTime"] = secs
+                            rpc_reply["result"] = {"allPrintTime": secs}
+
+                    elif key in ("cleanErr", "errorHandling"):
+                        # "Clear error" in Creality Print: release a finished/failed print, like auto-clear
+                        # does. Never touches a running print, and never restarts firmware.
+                        try:
+                            st = requests.get(f"{MOONRAKER}/printer/objects/query?print_stats", timeout=3).json()
+                            state = st["result"]["status"]["print_stats"].get("state")
+                        except Exception:
+                            state = ""
+                        if state in ("error", "complete", "cancelled"):
+                            send_gcode("SDCARD_RESET_FILE")
+                            send_gcode("CLEAR_PAUSE")
+                            LAST_ATTR_PAYLOAD = ""
+                        rpc_reply[key] = val
+
+                    elif key == "videoElapse":
+                        on = str(val) == "1"
+                        if timelapse_available() and set_timelapse(on):
+                            FAN_STATE["videoElapse"] = 1 if on else 0
+                        rpc_reply["videoElapse"] = FAN_STATE.get("videoElapse", 0) if timelapse_available() else 0
+
+                    elif key == "spaceInfo":
+                        mb = free_space_mb()
+                        if mb is not None:
+                            info = {"code": 0, "canUseSize": mb}
+                            rpc_reply.update(info)
+                            rpc_reply["result"] = info
+
+                    elif key == "cancelParseGCode":
+                        job = SEND_JOBS.get(safe_url(val))
+                        if job is not None:
+                            job["cancel"] = True
+                        rpc_reply["cancelParseGCode"] = str(val)
+
+                    elif key == "parseGCode" and str(params.get("isOnlySend", 0)) == "1":
+                        # Creality Print's "Send" (and the Cloud Uploader's Send to Printer): download the
+                        # file into the printer's files and never print it. Progress via queryParseGCode.
+                        if str(val).startswith("https://"):
+                            SEND_JOBS[safe_url(val)] = {"state": 1, "progress": 0, "t": time.time()}
+                            threading.Thread(target=save_cloud_gcode, args=(str(val),), daemon=True).start()
+                            rpc_reply.update({"parseGCode": str(val), "state": 1})
+                        else:
+                            log("[-] Ignoring parseGCode send without an https link.")
+                            rpc_reply.update({"parseGCode": str(val), "state": 3})
+
                     elif key == "print" and str(val).startswith("http"):
                         CLOUD_PRINT_URL = str(val)
                         IS_DOWNLOADING = True
@@ -758,60 +1080,12 @@ def on_message(client, userdata, msg):
 
                         def download_and_print(url, cfs_list=cfs_list, calibrate=calibrate):
                             global IS_DOWNLOADING, CURRENT_PRINT_ID, DOWNLOAD_LOCK_TIME
-                            # Stream to disk next to the bridge (not /tmp, which can be RAM-backed)
-                            # so large prints don't have to fit in memory on 1 GB boards.
                             tmp_files = []
                             body = None
                             try:
-                                log(f"[*] Downloading Cloud G-code: {safe_url(url)}")
-                                fd, raw_path = tempfile.mkstemp(prefix=".cc_dl_", dir=BASE_DIR)
-                                tmp_files.append(raw_path)
-                                with os.fdopen(fd, "wb") as out, requests.get(url, stream=True, timeout=60) as r:
-                                    r.raise_for_status()
-                                    for chunk in r.iter_content(chunk_size=1024 * 1024):
-                                        out.write(chunk)
-                                client.publish("v1/devices/me/telemetry", json.dumps({"dProgress": 50}))
-
-                                gcode_path = raw_path
-                                with open(raw_path, "rb") as f:
-                                    is_gzip = f.read(2) == b"\x1f\x8b"
-                                if is_gzip:
-                                    fd, gcode_path = tempfile.mkstemp(prefix=".cc_dl_", dir=BASE_DIR)
-                                    tmp_files.append(gcode_path)
-                                    with gzip.open(raw_path, "rb") as src, os.fdopen(fd, "wb") as dst:
-                                        shutil.copyfileobj(src, dst, 1024 * 1024)
-                                    os.remove(raw_path)
-                                    tmp_files.remove(raw_path)
-
-                                with open(gcode_path, "rb") as f:
-                                    text_data = f.read(32768).decode('utf-8', errors='ignore')
-                                real_name = ""
-
-                                match = re.search(r';\s*model_name\s*[:=]\s*([^\r\n]+)', text_data, re.IGNORECASE)
-                                if match:
-                                    real_name = match.group(1).strip().replace(" ", "_")
-
-                                if not real_name:
-                                    exc_match = re.search(r'EXCLUDE_OBJECT_DEFINE NAME=([^\s\.]+)', text_data, re.IGNORECASE)
-                                    if exc_match:
-                                        real_name = exc_match.group(1).strip()
-
-                                if not real_name:
-                                    obj_match = re.search(r';\s*printing object\s+([^\r\n]+)', text_data, re.IGNORECASE)
-                                    if obj_match:
-                                        real_name = obj_match.group(1).split("id:")[0].replace(".stl", "").replace(".STL", "").strip().replace(" ", "_")
-
-                                if real_name and not real_name.lower().endswith(".gcode"):
-                                    real_name += ".gcode"
-
-                                if not real_name:
-                                    base_name = safe_url(url).split("/")[-1].replace(".gz", "")
-                                    real_name = "CC_" + base_name
-                                    if not real_name.endswith(".gcode"):
-                                        real_name += ".gcode"
-
-                                # The name comes from inside the file: keep it a plain filename.
-                                real_name = re.sub(r"[^\w.\-]", "_", real_name).lstrip(".") or "CC_print.gcode"
+                                gcode_path, real_name = download_cloud_gcode(
+                                    url, tmp_files,
+                                    on_progress=lambda p: client.publish("v1/devices/me/telemetry", json.dumps({"dProgress": p})))
 
                                 log(f"[+] Uploading '{real_name}' to Moonraker & starting print (printId={CURRENT_PRINT_ID})...")
                                 client.publish("v1/devices/me/telemetry", json.dumps({"dProgress": 100}))
@@ -1144,6 +1418,9 @@ def main():
                     "video": 1 if VIDEO_ENABLED else 0
                 }
                 attr_payload.update(cfs_presence())
+                attr_payload.update({"caseFanPct": FAN_STATE["caseFanPct"], "auxiliaryFanPct": FAN_STATE["auxiliaryFanPct"],
+                                     "speedMode": FAN_STATE["speedMode"], "videoElapse": FAN_STATE["videoElapse"],
+                                     "features": device_features()})
                 if SELF_TEST_GCODE:
                     # Lets the app/website offer its "calibrate" option for this printer.
                     attr_payload.update({"withSelfTest": 1, "enableSelfTest": 1 if SELF_TEST["on"] else 0})
