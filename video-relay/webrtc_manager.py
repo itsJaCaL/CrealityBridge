@@ -3,6 +3,7 @@ import json
 import logging
 import asyncio
 import os
+import platform
 import time
 import numpy as np
 import cv2
@@ -19,16 +20,26 @@ def load_video_config():
     except Exception:
         return {"camera_url": "http://127.0.0.1/webcam/?action=stream", "rotation": 0}
 
+_IS_ARM = platform.machine().lower().startswith(("arm", "aarch64"))
+# Software H.264 is the heaviest part of the relay. On a Pi 3 full-size 30 fps can starve Klipper,
+# so ARM boards default to a small, slow stream. Override with max_fps / max_width in video_config.json.
+DEFAULT_MAX_FPS = 10 if _IS_ARM else 15
+DEFAULT_MAX_WIDTH = 640 if _IS_ARM else 1280
+
+
 class RawMjpegTrack(VideoStreamTrack):
-    def __init__(self, camera_url, rotation_deg=0):
+    def __init__(self, camera_url, rotation_deg=0, max_fps=DEFAULT_MAX_FPS, max_width=DEFAULT_MAX_WIDTH):
         super().__init__()
         self.camera_url = camera_url
         self.k_rot = (int(rotation_deg) // 90) % 4
+        self.min_interval = 1.0 / max(1.0, float(max_fps or DEFAULT_MAX_FPS))
+        self.max_width = int(max_width or 0)
+        self._last_sent = 0.0
         self._session = None
         self._closed = False
-        self._latest_img = None
+        self._latest_jpg = None
         self._new_frame_event = asyncio.Event()
-        
+
         self._scrape_task = asyncio.create_task(self._scrape_loop())
 
     async def _scrape_loop(self):
@@ -49,17 +60,9 @@ class RawMjpegTrack(VideoStreamTrack):
                         jpg_data = await part.read()
                         if not jpg_data.startswith(b'\xff\xd8'):
                             continue
-                            
-                        frame_array = np.frombuffer(jpg_data, dtype=np.uint8)
-                        img = cv2.imdecode(frame_array, cv2.IMREAD_COLOR)
-                        
-                        if img is not None:
-                            if self.k_rot != 0:
-                                img = np.rot90(img, k=self.k_rot, axes=(0, 1))
-                                img = np.ascontiguousarray(img)
-                                
-                            self._latest_img = img
-                            self._new_frame_event.set()
+                        # Keep only the newest JPEG; it is decoded in recv() when a frame is actually sent.
+                        self._latest_jpg = jpg_data
+                        self._new_frame_event.set()
 
             except Exception as e:
                 logging.error(f"Stream read error: {e}")
@@ -71,10 +74,17 @@ class RawMjpegTrack(VideoStreamTrack):
         if self._closed:
             raise Exception("Track is closed")
 
-        await self._new_frame_event.wait()
-        self._new_frame_event.clear()
+        while True:
+            wait = self._last_sent + self.min_interval - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            await self._new_frame_event.wait()
+            self._new_frame_event.clear()
+            img = self._decode(self._latest_jpg)
+            if img is not None:
+                break
+        self._last_sent = time.monotonic()
 
-        img = self._latest_img
         new_frame = VideoFrame.from_ndarray(img, format="bgr24")
         
         pts, time_base = await self.next_timestamp()
@@ -82,6 +92,21 @@ class RawMjpegTrack(VideoStreamTrack):
         new_frame.time_base = time_base
         
         return new_frame
+
+    def _decode(self, jpg_data):
+        if not jpg_data:
+            return None
+        img = cv2.imdecode(np.frombuffer(jpg_data, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+        if self.max_width and img.shape[1] > self.max_width:
+            scale = self.max_width / img.shape[1]
+            w = self.max_width - (self.max_width % 2)  # H.264 needs even sizes
+            h = max(2, int(img.shape[0] * scale) & ~1)
+            img = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
+        if self.k_rot != 0:
+            img = np.ascontiguousarray(np.rot90(img, k=self.k_rot, axes=(0, 1)))
+        return img
 
     def stop(self):
         super().stop()
@@ -155,7 +180,11 @@ class WebrtcManager:
         config = RTCConfiguration([RTCIceServer(s["urls"], s["username"], s["credential"]) for s in iceServers])
         pc = RTCPeerConnection(config)
 
-        video_track = RawMjpegTrack(cam_url, rot_deg)
+        video_track = RawMjpegTrack(
+            cam_url, rot_deg,
+            max_fps=vcfg.get("max_fps", DEFAULT_MAX_FPS),
+            max_width=vcfg.get("max_width", DEFAULT_MAX_WIDTH),
+        )
 
         self.peers[peer_id] = {
             "peerId": peer_id,
