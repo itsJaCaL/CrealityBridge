@@ -204,10 +204,25 @@ def ask_browser_code():
 
 
 def list_printers(uid, token, duid):
-    result = _api(
-        WWW, "/api/rest/print/cluster/ctl/getAvailableDevices",
-        {"page": 1, "pageSize": 50, "includeMatched": True}, uid, token, duid,
+    # The sending-prints list first; if that is empty, the list the Workbench beta page uses.
+    sources = (
+        ("/api/rest/print/cluster/ctl/getAvailableDevices", {"page": 1, "pageSize": 50, "includeMatched": True}),
+        ("/api/rest/print/cluster/devices/getUnGroupDevices", {"page": 1, "pageSize": 50}),
     )
+    for path, body in sources:
+        try:
+            result = _api(WWW, path, body, uid, token, duid)
+        except Exception as exc:
+            print(f"    ({path.rsplit('/', 1)[-1]}: {exc})")
+            continue
+        raw, printers = _parse_printers(result)
+        print(f"    ({path.rsplit('/', 1)[-1]}: {raw} entries, {len(printers)} usable)")
+        if printers:
+            return printers
+    return []
+
+
+def _parse_printers(result):
     items = []
     if isinstance(result, dict):
         for k in ("list", "deviceList", "records", "items"):
@@ -233,7 +248,7 @@ def list_printers(uid, token, duid):
                 name = str(it[k])
                 break
         printers.append({"name": name or "(unnamed)", "id": nid, "model": str(it.get("model") or "")})
-    return printers
+    return len(items), printers
 
 
 def get_key_jwt(uid, token, duid, dev_id):
@@ -348,6 +363,8 @@ def main():
             if not printers:
                 print("[-] No printers found on this account. Add the device in the Creality Cloud app first")
                 print("    (Workbench > + > Raspberry Pi), or pass --device-id.")
+                print("    If the device is already there, re-run the installer and choose the .tk key file option:")
+                print("    open the Raspberry Pi device on the website and use Download Key File.")
                 return 2
             matches = [p for p in printers if want_name and p["name"].strip().lower() == want_name]
             if len(matches) == 1:
