@@ -354,15 +354,36 @@ if [[ "$INSTALL_MODE" == "2" || "$INSTALL_MODE" == "3" ]]; then
         libavdevice-dev libavfilter-dev libopus-dev libvpx-dev pkg-config \
         libsrtp2-dev libssl-dev libffi-dev curl
 
+    # On ARM (Raspberry Pi etc.) pip often has no ready-made OpenCV wheel and falls back to
+    # building it from source, which fails (or takes hours on a Pi 3). Use the distro's
+    # OpenCV and NumPy instead and let the venv see them.
+    VIDEO_ARCH="$(uname -m)"
+    case "$VIDEO_ARCH" in
+        arm*|aarch64) VIDEO_USE_SYSTEM_CV=1 ;;
+        *) VIDEO_USE_SYSTEM_CV=0 ;;
+    esac
+
+    if [ "$VIDEO_USE_SYSTEM_CV" = "1" ]; then
+        echo -e "${C_YELLOW}[*] ARM board ($VIDEO_ARCH): installing OpenCV from the system packages...${C_RESET}"
+        apt-get install -y -qq python3-opencv python3-numpy
+    fi
+
     echo -e "${C_YELLOW}[*] Building Python virtual environment (venv_video)...${C_RESET}"
-    sudo -u $CURRENT_USER python3 -m venv "$INSTALL_DIR/video-relay/venv_video"
-    
-    echo -e "${C_YELLOW}[*] Installing WebRTC & OpenCV Python packages (this may take a minute)...${C_RESET}"
+    if [ "$VIDEO_USE_SYSTEM_CV" = "1" ]; then
+        # --clear so a venv left by an earlier failed run is rebuilt with system packages visible.
+        sudo -u $CURRENT_USER python3 -m venv --clear --system-site-packages "$INSTALL_DIR/video-relay/venv_video"
+        VIDEO_PIP_PKGS="aiortc aiohttp websockets websocket-client requests paho-mqtt"
+    else
+        sudo -u $CURRENT_USER python3 -m venv "$INSTALL_DIR/video-relay/venv_video"
+        VIDEO_PIP_PKGS="aiortc aiohttp websockets websocket-client requests paho-mqtt numpy<2 opencv-python-headless"
+    fi
+
+    echo -e "${C_YELLOW}[*] Installing WebRTC & OpenCV Python packages (this may take a while on a Pi)...${C_RESET}"
     VENV_PIP="$INSTALL_DIR/video-relay/venv_video/bin/pip"
     VIDEO_PIP_LOG="$INSTALL_DIR/video-relay/pip-install.log"
     {
         sudo -u $CURRENT_USER "$VENV_PIP" install --upgrade pip &&
-        sudo -u $CURRENT_USER "$VENV_PIP" install aiortc aiohttp websockets websocket-client requests paho-mqtt "numpy<2" opencv-python-headless
+        sudo -u $CURRENT_USER "$VENV_PIP" install $VIDEO_PIP_PKGS
     } >"$VIDEO_PIP_LOG" 2>&1 || true
     if ! sudo -u $CURRENT_USER "$INSTALL_DIR/video-relay/venv_video/bin/python3" -c "import aiortc, aiohttp, websocket, cv2, numpy" 2>/dev/null; then
         echo -e "${C_RED}[!] The video relay's Python packages did not install. Last lines of the pip output:${C_RESET}"
