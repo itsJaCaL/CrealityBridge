@@ -146,7 +146,9 @@ class WebrtcManager:
 
     async def add_peer(self, peer_id, peer_type, polite, media):
         vcfg = load_video_config()
-        cam_url = vcfg.get("camera_url", "http://127.0.0.1/webcam/?action=stream")
+        cam_url = (vcfg.get("camera_url") or "http://127.0.0.1/webcam/?action=stream").strip()
+        if "://" not in cam_url:
+            cam_url = "http://" + cam_url  # bare address like 192.168.1.160/webcam/?action=stream
         rot_deg = vcfg.get("rotation", 0)
 
         iceServers = [{"urls": self.urls, "username": self.username, "credential": self.credential}]
