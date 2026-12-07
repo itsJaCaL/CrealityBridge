@@ -367,14 +367,17 @@ if [[ "$INSTALL_MODE" == "2" || "$INSTALL_MODE" == "3" ]]; then
 
     if [ "$VIDEO_USE_SYSTEM_CV" = "1" ]; then
         echo -e "${C_YELLOW}[*] ARM board ($VIDEO_ARCH): installing OpenCV from the system packages...${C_RESET}"
-        apt-get install -y -qq python3-opencv python3-numpy
+        # python3-av links the system FFmpeg, which has libx264; pip's av wheels bundle an FFmpeg without it.
+        apt-get install -y -qq python3-opencv python3-numpy python3-av
     fi
 
     echo -e "${C_YELLOW}[*] Building Python virtual environment (venv_video)...${C_RESET}"
     if [ "$VIDEO_USE_SYSTEM_CV" = "1" ]; then
         # --clear so a venv left by an earlier failed run is rebuilt with system packages visible.
         sudo -u $CURRENT_USER python3 -m venv --clear --system-site-packages "$INSTALL_DIR/video-relay/venv_video"
-        VIDEO_PIP_PKGS="aiortc aiohttp websockets websocket-client requests paho-mqtt"
+        # aiortc 1.9 is the last release that accepts the distro's PyAV (<13). Build it here so it
+        # links this board's libvpx (piwheels' prebuilt one wants a newer libvpx than bookworm has).
+        VIDEO_PIP_PKGS="--no-binary aiortc aiortc==1.9.0 aiohttp websockets websocket-client requests paho-mqtt"
     else
         sudo -u $CURRENT_USER python3 -m venv "$INSTALL_DIR/video-relay/venv_video"
         VIDEO_PIP_PKGS="aiortc aiohttp websockets websocket-client requests paho-mqtt numpy<2 opencv-python-headless"
@@ -387,7 +390,7 @@ if [[ "$INSTALL_MODE" == "2" || "$INSTALL_MODE" == "3" ]]; then
         sudo -u $CURRENT_USER "$VENV_PIP" install --upgrade pip &&
         sudo -u $CURRENT_USER "$VENV_PIP" install $VIDEO_PIP_PKGS
     } >"$VIDEO_PIP_LOG" 2>&1 || true
-    if ! sudo -u $CURRENT_USER "$INSTALL_DIR/video-relay/venv_video/bin/python3" -c "import aiortc, aiohttp, websocket, cv2, numpy" 2>/dev/null; then
+    if ! sudo -u $CURRENT_USER "$INSTALL_DIR/video-relay/venv_video/bin/python3" -c "import aiortc, aiohttp, websocket, cv2, numpy, av; av.CodecContext.create('libx264', 'w')" 2>/dev/null; then
         echo -e "${C_RED}[!] The video relay's Python packages did not install. Last lines of the pip output:${C_RESET}"
         tail -n 25 "$VIDEO_PIP_LOG"
         echo -e "${C_RED}    Full log: $VIDEO_PIP_LOG${C_RESET}"
