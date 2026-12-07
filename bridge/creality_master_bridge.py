@@ -13,7 +13,10 @@ with open(CONFIG_PATH, "r") as f:
 TB_TOKEN = CONFIG.get("tb_token", "")
 JWT_TOKEN = CONFIG.get("jwt_token", "")
 BROKER = CONFIG.get("broker", "mqtt.crealitycloud.com")
-MOONRAKER = CONFIG.get("moonraker_url", "http://127.0.0.1:7125").rstrip("/")
+MOONRAKER = (CONFIG.get("moonraker_url") or "http://127.0.0.1:7125").strip().rstrip("/")
+if "://" not in MOONRAKER:
+    # People often type just the IP (e.g. 192.168.1.160); requests needs the scheme.
+    MOONRAKER = "http://" + MOONRAKER
 PRINTER_NAME = CONFIG.get("printer_name", "Larry")
 PRINTER_MODEL = CONFIG.get("printer_model", "Ender-3 S1 Pro")
 VIDEO_ENABLED = bool(CONFIG.get("video_enabled", False))

@@ -214,6 +214,7 @@ if [[ "$INSTALL_MODE" == "1" || "$INSTALL_MODE" == "2" ]]; then
 
     read -p "Enter local Moonraker URL [default: http://127.0.0.1:7125]: " MOONRAKER_URL
     MOONRAKER_URL="${MOONRAKER_URL:-http://127.0.0.1:7125}"
+    case "$MOONRAKER_URL" in *://*) ;; *) MOONRAKER_URL="http://$MOONRAKER_URL" ;; esac
 
     VIDEO_ENABLED="false"
     VIDEO_RELAY_URL="http://127.0.0.1:8555/control"
