@@ -70,6 +70,21 @@ The interactive installer will ask you for:
 
 * Your installation mode (Telemetry Only, All-in-One with Video, or Remote Video Node).
 
+* Your Moonraker and camera addresses. Typing just the IP (e.g. `192.168.1.160`) is fine; `http://` is added for you.
+
+> **Raspberry Pi / other ARM boards (video):** the installer uses the system's OpenCV and PyAV (`python3-opencv`,
+> `python3-av`) and builds `aiortc` 1.9.0 on the board, because pip's ready-made packages either have to be built
+> for hours or lack the H.264 encoder Creality's viewer needs. Expect the video step to take several minutes on a
+> Pi 3. Tested on Raspberry Pi OS Bookworm.
+
+## 🔄 Updating
+
+```
+cd ~/CrealityBridge && git pull
+sudo systemctl restart creality_bridge.service
+sudo systemctl restart creality_video.service
+```
+
 ## 🛠️ Service Management
 
 The installer runs the bridge as a background `systemd` service so it starts automatically when your printer boots up.
@@ -142,6 +157,7 @@ sudo bash install.sh --uninstall
 
 The uninstaller offers to remove the 2 GB `/swapfile` the video installer creates on low-RAM boards (answer No if the swapfile is your own).
 The `paho-mqtt` and `requests` pip packages are left installed because other tools may use them; remove them with `pip3 uninstall paho-mqtt requests` if you like.
+System packages the video installer added (FFmpeg, its development libraries, and on ARM `python3-opencv` and `python3-av`) are also left in place for the same reason. pip's download cache can be cleared with `rm -rf ~/.cache/pip`.
 
 ## ☕ Support
 
