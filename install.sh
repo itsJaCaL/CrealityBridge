@@ -321,6 +321,7 @@ if [[ "$INSTALL_MODE" == "2" || "$INSTALL_MODE" == "3" ]]; then
 
     read -p "Enter Camera Stream URL [default: $DEFAULT_CAM_URL]: " CAM_URL
     CAM_URL="${CAM_URL:-$DEFAULT_CAM_URL}"
+    case "$CAM_URL" in *://*) ;; *) CAM_URL="http://$CAM_URL" ;; esac
 
     echo -e "\n${C_CYAN}Select Camera Rotation:${C_RESET}"
     echo "  [1] 0 degrees   (No rotation)"
