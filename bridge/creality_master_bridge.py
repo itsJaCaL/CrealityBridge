@@ -231,6 +231,16 @@ def moonraker_post(endpoint, payload=None, timeout=5):
 def send_gcode(cmd):
     return moonraker_post("/printer/gcode/script", {"script": cmd})
 
+def clear_finished_state(state):
+    """Put Klipper back to standby after a print so the cloud app shows the printer free.
+    SDCARD_RESET_FILE does that on its own. CLEAR_PAUSE is only sent after an error, where a
+    pause can still be set: Happy Hare's CLEAR_PAUSE closes any popup on screen, which would
+    close a macro's end-of-print question before anyone could answer it."""
+    send_gcode("SDCARD_RESET_FILE")
+    if state == "error":
+        send_gcode("CLEAR_PAUSE")
+
+
 def take_self_test():
     """True once if calibrate was ticked for this print (and a calibrate G-code is set)."""
     wanted = SELF_TEST["on"] and time.time() - SELF_TEST["t"] < SELF_TEST_WINDOW
@@ -1032,8 +1042,7 @@ def on_message(client, userdata, msg):
                         except Exception:
                             state = ""
                         if state in ("error", "complete", "cancelled"):
-                            send_gcode("SDCARD_RESET_FILE")
-                            send_gcode("CLEAR_PAUSE")
+                            clear_finished_state(state)
                             LAST_ATTR_PAYLOAD = ""
                         rpc_reply[key] = val
 
@@ -1288,8 +1297,7 @@ def main():
                         completion_timer = time.time()
                     elif time.time() - completion_timer > AUTO_CLEAR_SECONDS:
                         log(f"[*] Auto-clearing Klipper '{klipper_state}' state to release Cloud UI...")
-                        send_gcode("SDCARD_RESET_FILE")
-                        send_gcode("CLEAR_PAUSE")
+                        clear_finished_state(klipper_state)
                         completion_timer = 0
                 else:
                     completion_timer = 0

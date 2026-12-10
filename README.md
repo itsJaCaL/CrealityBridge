@@ -129,7 +129,7 @@ Edit these and restart the bridge (`sudo systemctl restart creality_bridge.servi
 | Key | Default | What it does |
 | --- | --- | --- |
 | `led_on_gcode` / `led_off_gcode` | `""` (do nothing) | G-code for the app's LED button, e.g. `SET_LED LED=chamber WHITE=1` or `SET_PIN PIN=caselight VALUE=1`. |
-| `auto_clear_seconds` | `8` | Seconds after a print completes or is cancelled before the bridge resets Klipper's print state for the app. `-1` turns auto-clear off. |
+| `auto_clear_seconds` | `8` | Seconds after a print completes or is cancelled before the bridge resets Klipper's print state for the app (with `SDCARD_RESET_FILE`, so a popup a macro shows at the end of a print stays open). `-1` turns auto-clear off. |
 | `auto_clear_errors` | `false` | Also auto-clear Klipper `error` states. |
 | `self_test_gcode` | `""` (option hidden) | G-code run before a cloud print when **calibrate** is ticked (Creality Cloud app/website, or the Cloud Uploader plugin), e.g. `G28\nBED_MESH_CALIBRATE` or your own macro. The bridge waits for it to finish, then starts the print. If your `START_PRINT` loads a saved mesh, it replaces this one: use a macro that fits your start G-code. |
 | `case_fan_gcode` | `""` (slider does nothing) | G-code for the **case/chamber fan** slider in Creality Print. `{speed}` = 0.00-1.00, `{pct}` = 0-100, e.g. `SET_FAN_SPEED FAN=chamber_fan SPEED={speed}`. |
