@@ -73,7 +73,7 @@ The interactive installer will ask you for:
 * Your Moonraker and camera addresses. Typing just the IP (e.g. `192.168.1.160`) is fine; `http://` is added for you.
 
 > **Raspberry Pi / other ARM boards (video):** the installer uses the system's OpenCV and PyAV (`python3-opencv`,
-> `python3-av`) and builds `aiortc` 1.9.0 on the board, because pip's ready-made packages either have to be built
+> `python3-av`) and builds a matching `aiortc` on the board, because pip's ready-made packages either have to be built
 > for hours or lack the H.264 encoder Creality's viewer needs. Expect the video step to take several minutes on a
 > Pi 3. Tested on Raspberry Pi OS Bookworm.
 

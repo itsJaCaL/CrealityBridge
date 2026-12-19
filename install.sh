@@ -375,9 +375,17 @@ if [[ "$INSTALL_MODE" == "2" || "$INSTALL_MODE" == "3" ]]; then
     if [ "$VIDEO_USE_SYSTEM_CV" = "1" ]; then
         # --clear so a venv left by an earlier failed run is rebuilt with system packages visible.
         sudo -u $CURRENT_USER python3 -m venv --clear --system-site-packages "$INSTALL_DIR/video-relay/venv_video"
-        # aiortc 1.9 is the last release that accepts the distro's PyAV (<13). Build it here so it
-        # links this board's libvpx (piwheels' prebuilt one wants a newer libvpx than bookworm has).
-        VIDEO_PIP_PKGS="--no-binary aiortc aiortc==1.9.0 aiohttp websockets websocket-client requests paho-mqtt"
+        # Pick the aiortc release that accepts the distro's PyAV, or pip tries to compile another PyAV:
+        # bookworm has PyAV 10 (aiortc 1.9 needs <13), trixie has PyAV 14 (aiortc 1.13 needs 14.x).
+        # Build aiortc here so it links this board's libvpx (piwheels' prebuilt one wants a newer
+        # libvpx than bookworm has).
+        SYSTEM_AV_MAJOR="$(/usr/bin/python3 -c 'import av; print(av.__version__.split(".")[0])' 2>/dev/null || echo 0)"
+        if [ "$SYSTEM_AV_MAJOR" -ge 14 ]; then
+            AIORTC_VERSION="1.13.0"
+        else
+            AIORTC_VERSION="1.9.0"
+        fi
+        VIDEO_PIP_PKGS="--no-binary aiortc aiortc==$AIORTC_VERSION aiohttp websockets websocket-client requests paho-mqtt"
     else
         sudo -u $CURRENT_USER python3 -m venv "$INSTALL_DIR/video-relay/venv_video"
         VIDEO_PIP_PKGS="aiortc aiohttp websockets websocket-client requests paho-mqtt numpy<2 opencv-python-headless"
