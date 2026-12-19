@@ -62,7 +62,7 @@ sudo bash install.sh
 
 The interactive installer will ask you for:
 
-* How to sign in (web browser, email and password, or a pasted `.tk` key file). On a reinstall you can keep the existing sign-in.
+* How to sign in (web browser, email and password, or a pasted `.tk` key file). On a reinstall, pressing Enter keeps your existing sign-in and saved answers.
 
 * A display name for your printer.
 
@@ -74,15 +74,33 @@ The interactive installer will ask you for:
 
 > **Raspberry Pi / other ARM boards (video):** the installer uses the system's OpenCV and PyAV (`python3-opencv`,
 > `python3-av`) and builds a matching `aiortc` on the board, because pip's ready-made packages either have to be built
-> for hours or lack the H.264 encoder Creality's viewer needs. Expect the video step to take several minutes on a
+> for hours or don't match the system's libraries. Expect the video step to take several minutes on a
 > Pi 3. Tested on Raspberry Pi OS Bookworm.
 
 ## 🔄 Updating
 
 ```
-cd ~/CrealityBridge && git pull
-sudo systemctl restart creality_bridge.service
-sudo systemctl restart creality_video.service
+sudo bash ~/CrealityBridge/install.sh --update
+```
+
+This gets the latest version, reinstalls the video packages only if they changed or are broken, and restarts the
+services. Your settings and sign-in are kept. If your copy is too old to know `--update`, run
+`cd ~/CrealityBridge && git pull` once first.
+
+## 🩺 Something not working?
+
+```
+sudo bash ~/CrealityBridge/install.sh --check
+```
+
+This changes nothing. It tests the services, Moonraker, the camera, the video packages and the connection to
+Creality, and says what to do about anything that fails. Tokens, names and addresses are left out of the report, so
+you can paste it when asking for help.
+
+If only the video is broken, this rebuilds it and keeps your settings and sign-in:
+
+```
+sudo bash ~/CrealityBridge/install.sh --repair-video
 ```
 
 ## 🛠️ Service Management

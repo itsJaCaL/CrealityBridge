@@ -199,12 +199,12 @@ class WebrtcManager:
         @pc.on("iceconnectionstatechange")
         def on_iceconnectionstatechange():
             if pc.iceConnectionState in ("failed", "disconnected", "closed"):
-                self.close_queue.put(peer_id)
+                self.close_queue.put((peer_id, pc))
 
         @pc.on("connectionstatechange")
         def on_connectionstatechange():
             if pc.connectionState in ("failed", "disconnected", "closed"):
-                self.close_queue.put(peer_id)
+                self.close_queue.put((peer_id, pc))
 
     async def update_session_description(self, peer, description, peerId):
         try:
@@ -262,7 +262,11 @@ class WebrtcManager:
         except Exception:
             pass
 
-    async def remove_peer(self, peerId):
+    async def remove_peer(self, peerId, pc=None):
+        # A viewer can reconnect with the same id. A late "closed" from its old connection (pc)
+        # must not take down the new one.
+        if pc is not None and self.peers.get(peerId, {}).get("rtcPeerConnection") is not pc:
+            return
         peer = self.peers.pop(peerId, None)
         if peer:
             if peer.get("localVideoStream"):

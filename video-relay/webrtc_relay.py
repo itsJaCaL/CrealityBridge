@@ -13,6 +13,8 @@ from webrtc_manager import WebrtcManager
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("CrealityWebRTCRelay")
+# Creality's signaling script logs every message in full, including temporary TURN logins.
+logging.getLogger("octoprint.plugins.crealitycloud").setLevel(logging.WARNING)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TOKEN_CACHE_FILE = os.path.join(BASE_DIR, "token_cache.json")
@@ -38,6 +40,15 @@ def extract_sub_from_jwt(token_str):
         return decoded.get("sub", "")
     except Exception:
         return ""
+
+def describe_signal(msg):
+    """Only the kind of signaling message, never its contents (they carry TURN logins)."""
+    try:
+        data = json.loads(msg)
+        kind = (data.get("sdpMessage") or {}).get("type")
+        return f"{data.get('action')}" + (f"/{kind}" if kind else "")
+    except Exception:
+        return "unreadable"
 
 def save_cached_token(token_str):
     try:
@@ -127,14 +138,14 @@ class CrealityVideoRelay:
                 await asyncio.sleep(0.1)
                 if not self.websocket_queue.empty():
                     msg = self.websocket_queue.get()
-                    logger.info(f"[SIGNAL] Processing message: {msg[:120]}...")
+                    logger.info(f"[SIGNAL] Processing message: {describe_signal(msg)}")
                     await self.webrtc_mgr.signaling_message_handler(self.ws_client, msg)
                 if not self.close_queue.empty():
                     pid = self.close_queue.get()
                     if pid == "all":
                         logger.info("[*] Closing all peers")
                         break
-                    await self.webrtc_mgr.remove_peer(pid)
+                    await self.webrtc_mgr.remove_peer(*pid)
                 now = asyncio.get_event_loop().time()
                 if now - last_push >= 30:
                     last_push = now

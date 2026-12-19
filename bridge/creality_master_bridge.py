@@ -46,6 +46,9 @@ AUX_FAN_GCODE = str(CONFIG.get("aux_fan_gcode", "") or "").strip()
 # Speed % used for Creality's "Silent" speed mode.
 SILENT_SPEED_PCT = int(CONFIG.get("silent_speed_pct", 50))
 
+# Polls (about 2 s apart) Moonraker may miss before the cloud is told the printer isn't printing.
+OFFLINE_AFTER_POLLS = 3
+
 # --- GLOBALS ---
 CURRENT_PRINT_ID = ""
 PRINT_START_TIME = 0
@@ -241,20 +244,86 @@ def clear_finished_state(state):
         send_gcode("CLEAR_PAUSE")
 
 
+# The cloud print being started right now (download, upload, calibrate), or None. Only one at a time.
+START_JOB = None
+START_LOCK = threading.Lock()
+# What the newest printId replaced, so a refused print can give the running one its details back.
+PREV_PRINT = {}
+
+def print_state():
+    """Klipper's print state, or None if Moonraker couldn't be asked."""
+    try:
+        r = requests.get(f"{MOONRAKER}/printer/objects/query?print_stats", timeout=3)
+        r.raise_for_status()
+        return r.json()["result"]["status"]["print_stats"].get("state")
+    except Exception:
+        return None
+
+class PrinterBusy(Exception):
+    pass
+
+def ready_for_new_print(job):
+    """Clear a finished print's state before starting another. SDCARD_RESET_FILE also STOPS a running
+    print, so it must never be sent unless Klipper says nothing is printing or paused."""
+    if job.get("cancel"):
+        raise SendCancelled()
+    state = print_state()
+    if state is None:
+        raise PrinterBusy("couldn't check whether the printer is already printing")
+    if state in ("printing", "paused"):
+        raise PrinterBusy(f"the printer is already {state}")
+    send_gcode("SDCARD_RESET_FILE")
+    time.sleep(0.5)
+
+def begin_start():
+    """Claim the single print-start slot. Returns the job, or None if the printer is busy."""
+    global START_JOB
+    with START_LOCK:
+        if START_JOB is not None or print_state() in ("printing", "paused"):
+            return None
+        START_JOB = {"cancel": False}
+        return START_JOB
+
+def end_start(started):
+    """Release the slot. After a successful start, Klipper gets a while to report "printing"."""
+    global START_JOB, IS_DOWNLOADING, DOWNLOAD_LOCK_TIME
+    DOWNLOAD_LOCK_TIME = time.time()
+    IS_DOWNLOADING = bool(started)
+    with START_LOCK:
+        START_JOB = None
+
+def refuse_start(client, what):
+    """A print was sent while another is running or starting: ignore it and keep the current one's details."""
+    global CURRENT_PRINT_ID, PRINT_START_TIME, IS_DOWNLOADING, LAST_ATTR_PAYLOAD
+    log(f"[!] Ignoring {what}: the printer is already busy with another print.")
+    if PREV_PRINT and time.time() - PREV_PRINT["t"] < 60:
+        CURRENT_PRINT_ID, PRINT_START_TIME = PREV_PRINT["id"], PREV_PRINT["start"]
+        save_state_cache()
+        client.publish("v1/devices/me/attributes", json.dumps({
+            "printId": CURRENT_PRINT_ID, "printStartTime": str(PRINT_START_TIME) if PRINT_START_TIME else ""}))
+    PREV_PRINT.clear()
+    if START_JOB is None:
+        IS_DOWNLOADING = False
+    LAST_ATTR_PAYLOAD = ""
+
 def take_self_test():
     """True once if calibrate was ticked for this print (and a calibrate G-code is set)."""
     wanted = SELF_TEST["on"] and time.time() - SELF_TEST["t"] < SELF_TEST_WINDOW
     SELF_TEST["on"] = False
     return bool(wanted and SELF_TEST_GCODE)
 
+def start_print(filename):
+    """Start a file that is already on the printer. Returns False only if Moonraker refused it."""
+    res = moonraker_post("/printer/print/start", {"filename": filename})
+    if res is not None and res.status_code != 200:
+        log(f"[-] Moonraker refused to start '{filename}' (HTTP {res.status_code}).")
+        return False
+    return True
+
 def run_self_test():
     """Run the calibrate G-code and wait for it to finish (Moonraker answers when Klipper is done)."""
     log(f"[*] Calibrate before print: {SELF_TEST_GCODE!r}")
-    SELF_TEST["running"] = True   # keeps the "starting" state while it runs
-    try:
-        res = moonraker_post("/printer/gcode/script", {"script": SELF_TEST_GCODE}, timeout=3600)
-    finally:
-        SELF_TEST["running"] = False
+    res = moonraker_post("/printer/gcode/script", {"script": SELF_TEST_GCODE}, timeout=3600)
     if res is None or res.status_code != 200:
         log(f"[-] Calibrate G-code failed ({'no answer' if res is None else res.status_code}); printing anyway.")
         return False
@@ -826,6 +895,7 @@ def on_message(client, userdata, msg):
 
             if method in ["set", "get"]:
                 if "printId" in params and params["printId"]:
+                    PREV_PRINT.update(id=CURRENT_PRINT_ID, start=PRINT_START_TIME, t=time.time())
                     CURRENT_PRINT_ID = str(params["printId"])
                     PRINT_START_TIME = int(time.time())
                     IS_DOWNLOADING = True
@@ -945,6 +1015,12 @@ def on_message(client, userdata, msg):
                             rpc_reply.update({"opGcodeFile": val_str, "error": "no filename"})
                             continue
                         if fname:
+                            job = begin_start()
+                            if job is None:
+                                refuse_start(client, f"opGcodeFile {fname!r}")
+                                rpc_reply.update({"opGcodeFile": val_str, "error": "printer busy"})
+                                continue
+                            PREV_PRINT.clear()
                             if not CURRENT_PRINT_ID:
                                 CURRENT_PRINT_ID = str(uuid.uuid4()).replace("-", "")[:24]
                             PRINT_START_TIME = int(time.time())
@@ -956,19 +1032,25 @@ def on_message(client, userdata, msg):
                             local_cfs = params.get("filamentsList") if str(params.get("enableCfs", 0)) == "1" else None
                             calibrate = take_self_test()
 
-                            def start_local(fname=fname, local_cfs=local_cfs, calibrate=calibrate, target=val_str):
-                                global DOWNLOAD_LOCK_TIME
-                                # Force a state clear before starting to ensure Moonraker accepts the command
-                                send_gcode("SDCARD_RESET_FILE")
-                                time.sleep(0.5)
-                                if local_cfs and CFS_MODE != "off":
-                                    path = local_gcode_path(target)
-                                    if path:
-                                        apply_cfs_mapping(local_cfs, path)
-                                if calibrate:
-                                    run_self_test()
-                                    DOWNLOAD_LOCK_TIME = time.time()
-                                moonraker_post("/printer/print/start", {"filename": fname})
+                            def start_local(fname=fname, local_cfs=local_cfs, calibrate=calibrate, target=val_str, job=job):
+                                started = False
+                                try:
+                                    ready_for_new_print(job)
+                                    if local_cfs and CFS_MODE != "off":
+                                        path = local_gcode_path(target)
+                                        if path:
+                                            apply_cfs_mapping(local_cfs, path)
+                                    if calibrate:
+                                        run_self_test()
+                                    if job.get("cancel"):
+                                        raise SendCancelled()
+                                    started = start_print(fname)
+                                except SendCancelled:
+                                    log("[*] Print cancelled before it started.")
+                                except Exception as e:
+                                    log(f"[-] Could not start '{fname}': {redact_url_in(str(e))}")
+                                finally:
+                                    end_start(started)
                             # Calibrating takes minutes: don't block the MQTT thread.
                             threading.Thread(target=start_local, daemon=True).start()
                         LAST_ATTR_PAYLOAD = ""
@@ -1077,6 +1159,12 @@ def on_message(client, userdata, msg):
                             rpc_reply.update({"parseGCode": str(val), "state": 3})
 
                     elif key == "print" and str(val).startswith("http"):
+                        job = begin_start()
+                        if job is None:
+                            refuse_start(client, "a cloud print")
+                            rpc_reply["error"] = "printer busy"
+                            continue
+                        PREV_PRINT.clear()
                         CLOUD_PRINT_URL = str(val)
                         IS_DOWNLOADING = True
                         DOWNLOAD_LOCK_TIME = time.time()
@@ -1090,21 +1178,21 @@ def on_message(client, userdata, msg):
                         cfs_list = params.get("filamentsList") if str(params.get("enableCfs", 0)) == "1" else None
                         calibrate = take_self_test()
 
-                        def download_and_print(url, cfs_list=cfs_list, calibrate=calibrate):
-                            global IS_DOWNLOADING, CURRENT_PRINT_ID, DOWNLOAD_LOCK_TIME
+                        def download_and_print(url, cfs_list=cfs_list, calibrate=calibrate, job=job):
+                            started = False
                             tmp_files = []
                             body = None
                             try:
                                 gcode_path, real_name = download_cloud_gcode(
-                                    url, tmp_files,
+                                    url, tmp_files, cancelled=lambda: job.get("cancel"),
                                     on_progress=lambda p: client.publish("v1/devices/me/telemetry", json.dumps({"dProgress": p})))
 
                                 log(f"[+] Uploading '{real_name}' to Moonraker & starting print (printId={CURRENT_PRINT_ID})...")
                                 client.publish("v1/devices/me/telemetry", json.dumps({"dProgress": 100}))
                                 
-                                # Force clear leftover complete/cancel states before starting
-                                send_gcode("SDCARD_RESET_FILE")
-                                time.sleep(0.5)
+                                # Clear leftover complete/cancel states (and check again that nothing is printing:
+                                # someone may have started a print during a long download).
+                                ready_for_new_print(job)
 
                                 if cfs_list and CFS_MODE != "off":
                                     apply_cfs_mapping(cfs_list, gcode_path)
@@ -1121,12 +1209,17 @@ def on_message(client, userdata, msg):
                                 up.raise_for_status()
                                 if calibrate:
                                     run_self_test()
-                                    DOWNLOAD_LOCK_TIME = time.time()
-                                    moonraker_post("/printer/print/start", {"filename": real_name})
+                                    if job.get("cancel"):
+                                        raise SendCancelled()
+                                    started = start_print(real_name)
+                                else:
+                                    started = True
+                            except SendCancelled:
+                                log("[*] Print cancelled before it started.")
                             except Exception as de:
                                 log(f"[-] Download/Upload Error: {redact_url_in(str(de))}")
-                                IS_DOWNLOADING = False
                             finally:
+                                end_start(started)
                                 if body is not None:
                                     body.close()
                                 for p in tmp_files:
@@ -1134,7 +1227,7 @@ def on_message(client, userdata, msg):
                                         os.remove(p)
                                     except OSError:
                                         pass
-                        threading.Thread(target=download_and_print, args=(str(val),)).start()
+                        threading.Thread(target=download_and_print, args=(str(val),), daemon=True).start()
 
                     elif key == "pause":
                         if int(val) == 1:
@@ -1145,6 +1238,9 @@ def on_message(client, userdata, msg):
 
                     elif key == "stop":
                         if int(val) == 1:
+                            job = START_JOB
+                            if job is not None:
+                                job["cancel"] = True  # still downloading/calibrating: don't start it afterwards
                             moonraker_post("/printer/print/cancel")
                         LAST_ATTR_PAYLOAD = ""
                         client.publish("v1/devices/me/attributes", json.dumps({
@@ -1271,12 +1367,20 @@ def main():
     client.loop_start()
 
     completion_timer = 0
+    failed_polls = 0
 
     while True:
         try:
-            res = requests.get(f"{MOONRAKER}/printer/objects/query?print_stats&display_status&toolhead&heater_bed&extruder&gcode_move", timeout=2)
-            
-            if res.status_code == 200:
+            try:
+                res = requests.get(f"{MOONRAKER}/printer/objects/query?print_stats&display_status&toolhead&heater_bed&extruder&gcode_move", timeout=2)
+                problem = "" if res.status_code == 200 else f"HTTP {res.status_code}"
+            except requests.exceptions.RequestException as e:
+                res, problem = None, type(e).__name__
+
+            if not problem:
+                if failed_polls >= OFFLINE_AFTER_POLLS:
+                    log("[+] Moonraker is answering again.")
+                failed_polls = 0
                 data = res.json()["result"]["status"]
 
                 p_stats = data.get("print_stats", {})
@@ -1304,7 +1408,7 @@ def main():
 
                 if is_active_print and IS_DOWNLOADING:
                     IS_DOWNLOADING = False
-                elif IS_DOWNLOADING and not SELF_TEST.get("running") and (time.time() - DOWNLOAD_LOCK_TIME > 45):
+                elif IS_DOWNLOADING and START_JOB is None and (time.time() - DOWNLOAD_LOCK_TIME > 45):
                     IS_DOWNLOADING = False
 
                 state_code = 0
@@ -1469,9 +1573,16 @@ def main():
                     save_state_cache()
 
             else:
-                client.publish("v1/devices/me/attributes", json.dumps({
-                    "state": 0, "mcu_is_print": 0, "filename": "", "print": ""
-                }))
+                # A single slow answer is normal on a busy Pi, so only report it once it lasts.
+                failed_polls += 1
+                if failed_polls == OFFLINE_AFTER_POLLS:
+                    log(f"[-] Moonraker/Klipper is not answering ({problem}). Telling the cloud the printer is idle until it is back.")
+                    LAST_LOGGED_STATE = None
+                if failed_polls >= OFFLINE_AFTER_POLLS:
+                    LAST_ATTR_PAYLOAD = ""  # send everything again when it is back
+                    client.publish("v1/devices/me/attributes", json.dumps({
+                        "state": 0, "mcu_is_print": 0, "filename": "", "print": ""
+                    }))
 
         except Exception as e:
             log(f"[-] Loop Crash: {e}\n{traceback.format_exc()}")
