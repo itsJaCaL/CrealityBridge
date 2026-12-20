@@ -1,5 +1,25 @@
 # Creality Cloud Universal Klipper Bridge & WebRTC Video Relay
 
+> [!IMPORTANT]
+> **Installed before 20 December 2026? Your next update needs one extra step.**
+>
+> The project's history was tidied that day, so updating an older copy stops with a git error such as
+> `refusing to merge unrelated histories`. Your printer and settings are fine, and the bridge keeps running.
+> When you're not printing, run these two commands once:
+>
+> ```
+> cd ~/CrealityBridge && git fetch && git reset --hard origin/main
+> ```
+> ```
+> sudo bash ~/CrealityBridge/install.sh --update
+> ```
+>
+> This keeps your settings and sign-in, but undoes any changes you made to the bridge's own files. After that,
+> updates work normally.
+>
+> **Using Happy Hare?** You need this update for multi-colour prints from Cloud Uploader 1.8.5, Workbench 1.3.4 and
+> Model Browser 1.4.1 or newer.
+
 Connect **any** Klipper/Moonraker 3D printer to the Creality Cloud ecosystem.
 
 Whether you are running a fully custom Raspberry Pi/BTT CB1 build, or a closed-ecosystem device like the **Creality Sonic Pad** or **Nebula Pad**, this bridge translates native Klipper/Moonraker telemetry into Creality Cloud's MQTT protocol. It enables full remote control, slicing, and monitoring from the Creality Cloud mobile app or web browser.
@@ -87,13 +107,7 @@ This gets the latest version, reinstalls the video packages only if they changed
 services. Your settings and sign-in are kept. If your copy is too old to know `--update`, run
 `cd ~/CrealityBridge && git pull` once first.
 
-**Installed before 20 December 2026?** The project's history was tidied that day, so the update can stop with a git
-error. Run this once, then update as above. It keeps `config.json`, but undoes any changes you made to the bridge's
-own files:
-
-```
-cd ~/CrealityBridge && git fetch && git reset --hard origin/main
-```
+**Installed before 20 December 2026?** Follow the one-off step at the top of this page first.
 
 ## 🩺 Something not working?
 
