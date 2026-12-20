@@ -87,6 +87,14 @@ This gets the latest version, reinstalls the video packages only if they changed
 services. Your settings and sign-in are kept. If your copy is too old to know `--update`, run
 `cd ~/CrealityBridge && git pull` once first.
 
+**Installed before 20 December 2026?** The project's history was tidied that day, so the update can stop with a git
+error. Run this once, then update as above. It keeps `config.json`, but undoes any changes you made to the bridge's
+own files:
+
+```
+cd ~/CrealityBridge && git fetch && git reset --hard origin/main
+```
+
 ## 🩺 Something not working?
 
 ```
