@@ -529,21 +529,36 @@ def parse_gcode_for_app(target):
         reply["filamentColorUsedList"].append(grams[i] if i < len(grams) else 0)
     return reply
 
+def cfs_entry_tools(entries):
+    """G-code tools named by filamentId (T1A = T0, T1B = T1, ...), or None if it doesn't name them.
+    Creality Print 7.2 sends the tool in filamentId and the CFS slot in cId. Older Uploader versions send
+    the slot in both, so filamentId only counts as the tool when it differs from cId in some entry."""
+    tools = [slot_to_gate(e.get("filamentId")) for e in entries]
+    if any(t is None or t < 0 for t in tools) or len(set(tools)) != len(tools):
+        return None
+    slots = [slot_to_gate(e.get("cId")) for e in entries]
+    return tools if any(s is not None and s != t for s, t in zip(slots, tools)) else None
+
 def apply_cfs_mapping(filaments_list, gcode_path):
     """Point each G-code tool at the MMU gate the cloud mapped it to (Happy Hare tool-to-gate map).
-    The cloud sends one entry per filament the slicer used, in slicer order."""
+    The cloud sends one entry per filament the slicer used, in slicer order. cId is the slot to print from."""
     entries = [e for e in (filaments_list or []) if isinstance(e, dict)]
     if not entries:
         return
     total, used = gcode_tool_usage(gcode_path)
-    if total and len(entries) == total:
+    named = cfs_entry_tools(entries)
+    if named:
+        tools = named
+    elif total and len(entries) == total:
         tools = list(range(total))
     elif used and len(entries) == len(used):
         tools = used
     else:
         tools = list(range(len(entries)))
     for tool, e in zip(tools, entries):
-        gate = slot_to_gate(e.get("filamentId")) if slot_to_gate(e.get("filamentId")) is not None else slot_to_gate(e.get("cId"))
+        gate = slot_to_gate(e.get("cId"))
+        if gate is None:
+            gate = slot_to_gate(e.get("filamentId"))
         if gate is None:
             log(f"[-] CFS mapping: no slot for tool {tool}: {e!r}")
             continue
