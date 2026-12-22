@@ -369,7 +369,8 @@ def hh_color(value):
     return v[:6].upper() if len(v) in (6, 8) else ""
 
 def get_mmu_gates():
-    """Gates of a Happy Hare MMU as [{gate, loaded, material, color, name, vendor}]; [] if none."""
+    """Gates of a Happy Hare MMU as [{gate, loaded, known, material, color, name, vendor, temp, ...}]; [] if none.
+    known = there is something to show: filament in the gate, or a material set for it (in Happy Hare or the app)."""
     if CFS_MODE == "off":
         return []
     fields = ("num_gates,gate_status,gate_color,gate_material,gate_filament_name,gate_vendor,gate_temperature,gate,filament,"
@@ -392,7 +393,7 @@ def get_mmu_gates():
     for g in range(count):
         material = str(at("gate_material", g)).strip()
         status = int(at("gate_status", g, 0) or 0)  # Happy Hare: -1 unknown, 0 empty, 1/2 loaded
-        gates.append({"gate": g, "loaded": status > 0, "material": material,
+        gates.append({"gate": g, "loaded": status > 0, "known": status > 0 or bool(material), "material": material,
                       "color": hh_color(at("gate_color", g)),
                       "name": str(at("gate_filament_name", g)).strip(), "vendor": str(at("gate_vendor", g)).strip(),
                       "temp": int(at("gate_temperature", g, 0) or 0), "selected": loaded_now and g == current,
@@ -433,9 +434,9 @@ def build_cfs_list(gates):
     for b in range((len(gates) + 3) // 4):
         ports = []
         for g in gates[b * 4:b * 4 + 4]:
-            on = g["loaded"]
-            ports.append({"cId": gate_to_slot(g["gate"]), "filamentType": g["material"] if on else "",
-                          "filamentsColor": "#FF" + (g["color"] or "FFFFFF") if on else "",
+            on, shown = g["loaded"], g.get("known", g["loaded"])   # an empty gate with a material set is shown, as empty
+            ports.append({"cId": gate_to_slot(g["gate"]), "filamentType": g["material"] if shown else "",
+                          "filamentsColor": "#FF" + (g["color"] or "FFFFFF") if shown else "",
                           "filamentName": g["name"] or g["material"], "vendor": g["vendor"] or "Generic",
                           "percent": 100 if on else 0, "filamentProgress": 1 if on else 0,
                           "state": 1 if on else 0, "rfidState": 1 if on else 0, "rfid": "", "attach": on,
@@ -457,7 +458,7 @@ def build_slot_info(gates, slot):
     """Reply to {"cId": "T1A"}: the details Creality Print shows for one slot."""
     gate = slot_to_gate(slot)
     g = next((x for x in gates if x["gate"] == gate), None)
-    if not g or not g["loaded"]:
+    if not g or not g.get("known", g["loaded"]):
         return {"cId": slot, "filamentType": "", "filamentsColor": "", "name": ""}
     temp = g.get("temp") or 0
     return {"cId": slot, "name": g["name"] or g["material"], "filamentType": g["material"],
@@ -472,10 +473,10 @@ def build_boxs_info(gates):
     for b in range((len(gates) + 3) // 4):
         mats = []
         for g in gates[b * 4:b * 4 + 4]:
-            on = g["loaded"]
+            on, shown = g["loaded"], g.get("known", g["loaded"])
             temp = g.get("temp") or 0
-            mats.append({"id": g["gate"] % 4, "vendor": g["vendor"] or "Generic", "type": g["material"] if on else "",
-                         "color": "#0" + (g["color"] or "FFFFFF").lower() if on else "", "name": g["name"] or g["material"],
+            mats.append({"id": g["gate"] % 4, "vendor": g["vendor"] or "Generic", "type": g["material"] if shown else "",
+                         "color": "#0" + (g["color"] or "FFFFFF").lower() if shown else "", "name": g["name"] or g["material"],
                          "rfid": "", "percent": 100 if on else 0, "state": 1 if on else 0,
                          "selected": 1 if g.get("selected") else 0, "editStatus": 0, "pressure": 0.04,
                          "minTemp": max(0, temp - 20) if temp else 190, "maxTemp": temp + 20 if temp else 230})
@@ -498,7 +499,7 @@ def endless_groups_for_app(gates):
     for members in groups.values():
         if len(members) < 2:
             continue
-        first = next((m for m in members if m["loaded"]), members[0])
+        first = next((m for m in members if m["loaded"]), None) or next((m for m in members if m.get("known")), members[0])
         out.append([first["material"], "#FF" + (first["color"] or "FFFFFF"),
                     [gate_to_slot(m["gate"]) for m in members], first["material"]])
     return out
@@ -847,7 +848,8 @@ def get_exclude_objects():
 def sanitize_filename(p):
     if not p:
         return ""
-    return p.lstrip("/").replace("gcodes/", "")
+    p = p.lstrip("/")
+    return p[len("gcodes/"):] if p.startswith("gcodes/") else p
 
 def get_clean_moonraker_files():
     try:
@@ -1100,7 +1102,7 @@ def read_picture(path):
         return meta, None
     folder = os.path.dirname(path)
     png_path = f"{folder}/{rel}" if folder else rel
-    img = requests.get(f"{MOONRAKER}/server/files/gcodes/{png_path}", timeout=5)
+    img = requests.get(f"{MOONRAKER}/server/files/gcodes/{requests.utils.quote(png_path)}", timeout=5)
     if img.status_code != 200:
         raise ThumbnailError(f"Moonraker could not send the picture (HTTP {img.status_code})")
     png = img.content
@@ -1713,6 +1715,9 @@ def printer_file_path(target):
     if os.path.isabs(t) and os.path.realpath(t).startswith(real_root + os.sep):
         path = os.path.realpath(t)
         return path if os.path.isfile(path) else None
+    if t.startswith("/") and "/gcodes/" in t and not t.startswith(("/local", "/usb")):
+        # The stock app names files by the K2's own path (/mnt/UDISK/printer_data/gcodes/...): same folder here.
+        t = t.split("/gcodes/", 1)[1]
     return local_gcode_path(t)
 
 def file_in_use(rel):
@@ -1762,6 +1767,14 @@ def rename_printer_file(request):
     except Exception as e:
         log(f"[-] Rename failed for '{rel}': {e}")
         return False
+
+def rename_box(value):
+    """The other rename form, opGcodeFile "renamebox:/local:sub/old.gcode:new.gcode" (folder:file:new name)."""
+    m = re.match(r"^renamebox:/(local|usb):(.+):([^:]+)$", str(value or ""), re.I)
+    if not m:
+        log(f"[-] Not renaming: I couldn't read {value!r}.")
+        return False
+    return rename_printer_file({"filePath": "/local/" + m.group(2).lstrip("/"), "reName": m.group(3)})
 
 def delete_printer_file(target):
     """Creality Print's file delete (deleteLocalFiles): only files inside the gcodes folder, never the
@@ -2019,6 +2032,19 @@ def on_message(client, userdata, msg):
 
                     elif key == "opGcodeFile":
                         val_str = str(val)
+                        scheme = re.match(r"^([a-zA-Z]+):(?=/)", val_str)
+                        scheme = scheme.group(1).lower() if scheme else ""
+                        if scheme == "deletebox" and method == "set":
+                            # The app's delete button for one file: never a print.
+                            rpc_reply.update({"opGcodeFile": val_str} if delete_printer_file(val_str) else {"opGcodeFile": val_str, "error": "refused"})
+                            continue
+                        if scheme == "renamebox" and method == "set":
+                            rpc_reply.update({"opGcodeFile": val_str} if rename_box(val_str) else {"opGcodeFile": val_str, "error": "refused"})
+                            continue
+                        if scheme and scheme != "printbox":
+                            log(f"[-] Ignoring opGcodeFile {val_str!r}: I don't know what '{scheme}:' asks for, so nothing was printed.")
+                            rpc_reply.update({"opGcodeFile": val_str, "error": "unknown request"})
+                            continue
                         fname = ""
                         for prefix in ("/local/", "/usb/"):
                             if prefix in val_str:
@@ -2106,7 +2132,7 @@ def on_message(client, userdata, msg):
                         LAST_ATTR_PAYLOAD = ""
                         rpc_reply["speedMode"] = val
 
-                    elif key == "deleteLocalFiles":
+                    elif key == "deleteLocalFiles" and method == "set":
                         targets = list(dict.fromkeys(str(t) for t in (val if isinstance(val, list) else [val])))
                         if len(targets) > 100:
                             log(f"[-] Deleting only the first 100 of {len(targets)} files asked for.")

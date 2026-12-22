@@ -18,7 +18,10 @@
 > updates work normally.
 >
 > **Using Happy Hare?** You need this update for multi-colour prints from Cloud Uploader 1.8.5, Workbench 1.3.4 and
-> Model Browser 1.4.1 or newer.
+> Model Browser 1.4.1 or newer, and for the app's CFS buttons (see **CFS buttons in the app** below).
+>
+> **File pictures in the app** need one nginx rule. `install.sh --update` adds it for you; if you updated another
+> way, see **File pictures in the app** below.
 
 Connect **any** Klipper/Moonraker 3D printer to the Creality Cloud ecosystem.
 
@@ -42,11 +45,12 @@ Whether you are running a fully custom Raspberry Pi/BTT CB1 build, or a closed-e
 
 * **Multi-colour (MMU as CFS):** With Happy Hare (ERCF, Tradrack, ...) and a multi-colour model (K2 Plus, K2 Pro, K2, Creality Hi, SPARKX i7), your gates show up as CFS slots, with their material and colour: gate 0 = T1A, gate 1 = T1B ... gate 4 = T2A. A multi-colour cloud print sets Happy Hare's tool-to-gate map (`MMU_TTG_MAP`) to the slots you chose, then starts.
   * Shows in the Creality Cloud phone app and on the website's Workbench, in the Creality Cloud Uploader and Cloud Browser OrcaSlicer plugins, and in cloud print dialogs.
+  * The app's CFS buttons work too: edit a slot's filament, load and unload, and auto refill. See **CFS buttons in the app** below.
 
 * **Print from the Workbench:** Files already on the printer can be printed from the Creality Cloud app or website. The bridge reads the file's filaments for the app, so multi-colour files can be mapped to CFS slots before printing.
 
 * **Send without printing:** Creality Print's **Send** button (and the Cloud Uploader plugin's **Send to Printer (don't print)**) puts a file in the printer's file list without starting it, even while another print is running. Creality Print's free-space check and Cancel work too.
-* **More Creality Print controls:** part, case and auxiliary fan sliders, Silent speed mode, deleting printer files (never the one printing), skipping objects, clearing a failed print, total print time, and timelapse on/off when [moonraker-timelapse](https://github.com/mainsail-crew/moonraker-timelapse) is installed.
+* **More Creality Print controls:** part, case and auxiliary fan sliders, Silent speed mode, renaming and deleting printer files (never the one printing), skipping objects, clearing a failed print, total print time, and timelapse on/off when [moonraker-timelapse](https://github.com/mainsail-crew/moonraker-timelapse) is installed.
 * **Calibrate before printing:** Set `self_test_gcode` (see Optional Settings) and the app's and website's **calibrate** option runs it before the print.
 
 ## ⚙️ Installation
@@ -183,14 +187,33 @@ Edit these and restart the bridge (`sudo systemctl restart creality_bridge.servi
 | `thumbnail_port` | `7128` | The phone app and the new web workbench fetch file pictures from the printer itself, as they do from Creality's own printers. The bridge serves them on `127.0.0.1` at this port, and the installer adds one nginx rule that passes `/downloads/` on to it (see **File pictures in the app** below). `0` turns it off. |
 | `mqtt_port` / `mqtt_tls` | `1883` / `false` | Creality's broker currently only offers plain MQTT on 1883, so commands and the device token are not encrypted in transit. These exist in case TLS becomes available. |
 
+### CFS buttons in the app
+
+With Happy Hare and `cfs_mode` left on `auto`, the buttons on the app's CFS screen work on your MMU. Slot T1A is
+gate 0, T1B gate 1, T1C gate 2, T1D gate 3, T2A gate 4, and so on.
+
+| Button in the app | What happens on the printer |
+| --- | --- |
+| **Edit a slot** (material, colour, name, brand, nozzle temperature) | Saved to that gate in Happy Hare (`MMU_GATE_MAP`). The temperature saved is the middle of the app's min and max. The slot shows it straight away, even if the gate is empty: an empty gate shows its material and colour, marked as empty. |
+| **Load** | Heats to the app's temperature and loads that gate. If another gate is loaded, it is unloaded first. Uses `JKS_LOAD` / `JKS_UNLOAD` when the JaCaL Klipper Suite is installed, otherwise Happy Hare's `MMU_UNLOAD`, `MMU_SELECT` and `MMU_LOAD`. |
+| **Unload** | Unloads the filament in the toolhead (`JKS_UNLOAD` or `MMU_UNLOAD`). Only for the gate that is actually loaded. |
+| **Read RFID again** | Happy Hare has no RFID reader, so the slot list is just read again. Nothing moves. |
+| **Auto refill** switch | Turns Happy Hare's EndlessSpool on or off. |
+| **Same-material groups** | Sets EndlessSpool's groups, so a run-out carries on from another gate in the same group. |
+| **External spool holder** | Not part of the MMU, so edits to it are ignored and it can't be loaded from the app. On a printer without an MMU, load and unload use `JKS_LOAD` / `JKS_UNLOAD` if you have them. |
+
+Load and unload are refused, and the bridge log says why, while a print is running, paused or being started, while
+Happy Hare is busy, or when the gate doesn't exist. Only one load or unload runs at a time.
+
 ### File pictures in the app
 
 Creality's phone app and new web workbench load each file's picture straight from the printer, at
 `http://<printer>/downloads/thumbnail/...`. On a Klipper printer, port 80 belongs to Mainsail or Fluidd, so the
 installer adds one small nginx rule that passes only `/downloads/` (and `/humbnail/`) on to the bridge. Mainsail
 and Fluidd work as before. The site file is backed up to `/etc/nginx/creality-bridge-backup/` first, and if nginx
-doesn't accept the change it is put back straight away. To set it up on a copy installed before this existed, or to
-take it out again:
+doesn't accept the change it is put back straight away. `install.sh --update` sets it up for you. If you updated
+some other way (for example by copying the bridge file), run the first command below once; the second takes it out
+again:
 
 ```
 sudo bash ~/CrealityBridge/bridge/bridge-thumbs-nginx.sh

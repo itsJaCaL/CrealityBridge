@@ -446,6 +446,11 @@ class PrinterFiles(unittest.TestCase):
         for t in ("/local/../secret.gcode", os.path.join(self.dir, "secret.gcode"), "/local/sub", "", None):
             self.assertIsNone(bridge.printer_file_path(t), t)
 
+    def test_stock_k2_path(self):
+        self.assertEqual(bridge.printer_file_path("/mnt/UDISK/printer_data/gcodes/sub/c.gcode"),
+                         os.path.realpath(os.path.join(self.root, "sub", "c.gcode")))
+        self.assertIsNone(bridge.printer_file_path("/mnt/UDISK/printer_data/gcodes/../secret.gcode"))
+
     def test_delete_batch_through_the_app(self):
         deleted = []
         with mock.patch.object(bridge.requests, "delete",
@@ -454,6 +459,108 @@ class PrinterFiles(unittest.TestCase):
                 "/local/a.gcode", "/local/a.gcode", "/local/../secret.gcode", "/local/sub/c.gcode"]}})
         self.assertEqual(reply["deleteLocalFiles"], ["/local/a.gcode", "/local/sub/c.gcode"])
         self.assertEqual([u.rsplit("/gcodes/", 1)[1] for u in deleted], ["a.gcode", "sub/c.gcode"])
+
+
+class EmptyGatesShown(unittest.TestCase):
+    """A gate with no filament but a material set (in Happy Hare or the app) shows that material, marked empty."""
+    STATUS = {"num_gates": 4, "gate": 1, "filament": "Loaded", "gate_status": [0, 1, 0, -1],
+              "gate_material": ["", "ABS", "PETG", ""], "gate_color": ["", "ff00aa", "00aa00", ""],
+              "gate_filament_name": ["", "Pink", "Green PETG", ""], "gate_vendor": ["", "", "TestBrand", ""],
+              "gate_temperature": [200, 250, 235, 200], "endless_spool_enabled": 1,
+              "endless_spool_groups": [0, 1, 2, 3]}
+
+    def gates(self):
+        body = {"result": {"status": {"mmu": self.STATUS}}}
+        with mock.patch.object(bridge.requests, "get", return_value=FakeResponse(body=body)):
+            return bridge.get_mmu_gates()
+
+    def test_known_flag(self):
+        gates = self.gates()
+        self.assertEqual([(g["loaded"], g["known"]) for g in gates],
+                         [(False, False), (True, True), (False, True), (False, False)])
+
+    def test_cfs_list(self):
+        ports = bridge.build_cfs_list(self.gates())["cfsList"][0]["portList"]
+        empty_set = ports[2]
+        self.assertEqual((empty_set["filamentType"], empty_set["filamentsColor"]), ("PETG", "#FF00AA00"))
+        self.assertEqual((empty_set["state"], empty_set["attach"], empty_set["filamentProgress"], empty_set["percent"]),
+                         (0, False, 0, 0))
+        self.assertEqual((ports[0]["filamentType"], ports[0]["filamentsColor"]), ("", ""))
+        self.assertEqual((ports[1]["filamentType"], ports[1]["state"], ports[1]["attach"]), ("ABS", 1, True))
+
+    def test_slot_details(self):
+        info = bridge.build_slot_info(self.gates(), "T1C")
+        self.assertEqual((info["filamentType"], info["filamentsColor"], info["cBrandName"], info["name"]),
+                         ("PETG", "#FF00AA00", "TestBrand", "Green PETG"))
+        self.assertEqual((info["nozzleTempMin"], info["nozzleTempMax"]), (215, 255))
+        self.assertEqual(bridge.build_slot_info(self.gates(), "T1A")["filamentType"], "")
+
+    def test_boxs_info(self):
+        mats = bridge.build_boxs_info(self.gates())["materialBoxs"][0]["materials"]
+        self.assertEqual((mats[2]["type"], mats[2]["color"], mats[2]["state"], mats[2]["percent"]),
+                         ("PETG", "#000aa00", 0, 0))
+        self.assertEqual(mats[0]["type"], "")
+
+    def test_slot_get_through_the_app(self):
+        with mock.patch.object(bridge, "get_mmu_gates", return_value=self.gates()):
+            reply = run_rpc({"method": "get", "params": {"cId": "T1C"}})
+        self.assertEqual(reply["filamentType"], "PETG")
+
+
+class OpGcodeFile(unittest.TestCase):
+    """opGcodeFile is also the app's single-file delete and rename: those must never start a print."""
+    def test_deletebox_deletes_and_never_prints(self):
+        with mock.patch.object(bridge, "delete_printer_file", return_value=True) as delete, \
+                mock.patch.object(bridge, "begin_start") as start:
+            reply = run_rpc({"method": "set", "params": {"opGcodeFile": "deletebox:/local/bracket.gcode"}})
+        delete.assert_called_once_with("deletebox:/local/bracket.gcode")
+        start.assert_not_called()
+        self.assertEqual(reply["opGcodeFile"], "deletebox:/local/bracket.gcode")
+        self.assertNotIn("error", reply)
+
+    def test_renamebox(self):
+        with mock.patch.object(bridge, "rename_printer_file", return_value=True) as ren, \
+                mock.patch.object(bridge, "begin_start") as start:
+            run_rpc({"method": "set", "params": {"opGcodeFile": "renamebox:/local:sub/old.gcode:new.gcode"}})
+        ren.assert_called_once_with({"filePath": "/local/sub/old.gcode", "reName": "new.gcode"})
+        start.assert_not_called()
+
+    def test_unknown_scheme_never_prints(self):
+        with mock.patch.object(bridge, "begin_start") as start, mock.patch.object(bridge, "delete_printer_file") as delete:
+            reply = run_rpc({"method": "set", "params": {"opGcodeFile": "copybox:/local/bracket.gcode"}})
+        start.assert_not_called()
+        delete.assert_not_called()
+        self.assertEqual(reply["error"], "unknown request")
+
+    def test_printbox_still_prints(self):
+        with mock.patch.object(bridge, "begin_start", return_value=None) as start, \
+                mock.patch.object(bridge, "refuse_start"):
+            run_rpc({"method": "set", "params": {"opGcodeFile": "printbox:/local/bracket.gcode"}})
+        start.assert_called_once()
+
+    def test_delete_batch_needs_set(self):
+        with mock.patch.object(bridge, "delete_printer_file") as delete:
+            run_rpc({"method": "get", "params": {"deleteLocalFiles": ["/local/a.gcode"]}})
+        delete.assert_not_called()
+
+
+class FileNames(unittest.TestCase):
+    def test_sanitize_only_cuts_a_leading_gcodes_folder(self):
+        self.assertEqual(bridge.sanitize_filename("/gcodes/a.gcode"), "a.gcode")
+        self.assertEqual(bridge.sanitize_filename("oldgcodes/a.gcode"), "oldgcodes/a.gcode")
+        self.assertEqual(bridge.sanitize_filename("sub/gcodes/a.gcode"), "sub/gcodes/a.gcode")
+
+    def test_picture_path_is_quoted(self):
+        meta = {"thumbnails": [{"relative_path": ".thumbs/part #2-300x300.png", "width": 300, "height": 300}]}
+        urls = []
+
+        def get(url, params=None, timeout=None):
+            urls.append(url)
+            return FakeResponse(body={"result": meta}) if "metadata" in url else \
+                types.SimpleNamespace(status_code=200, content=bridge.PNG_SIGNATURE + b"x")
+        with mock.patch.object(bridge.requests, "get", get):
+            bridge.read_picture("sub/part #2.gcode")
+        self.assertTrue(urls[1].endswith("/server/files/gcodes/sub/.thumbs/part%20%232-300x300.png"), urls[1])
 
 
 class FakeClient:
