@@ -1667,12 +1667,14 @@ def main():
 
     client.on_message = on_message
     client.on_connect = on_connect
-    client.reconnect_delay_set(min_delay=2, max_delay=300)
+    client.reconnect_delay_set(min_delay=2, max_delay=60)
     if MQTT_TLS:
         client.tls_set()
 
     # Retry here with backoff instead of exiting, so being offline doesn't
     # make systemd restart us (and re-hit importDevice) every 3 seconds.
+    # Capped at 30 s: after a reboot Wi-Fi can take minutes, and a long wait
+    # would leave the printer offline in the app well after the network is back.
     delay = 5
     while True:
         if not imported:
@@ -1684,7 +1686,7 @@ def main():
         except Exception as e:
             log(f"[-] MQTT connection failed ({e}); retrying in {delay}s")
             time.sleep(delay)
-            delay = min(delay * 2, 300)
+            delay = min(delay * 2, 30)
     client.loop_start()
 
     completion_timer = 0
