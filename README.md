@@ -179,8 +179,25 @@ Edit these and restart the bridge (`sudo systemctl restart creality_bridge.servi
 | `max_download_mb` | `1024` | Biggest cloud file the bridge will download, in MB. |
 | `max_unzipped_mb` | `4096` | Biggest size a cloud file may unzip to, in MB. Whatever the limits, a download stops before the storage drops below 100 MB free. |
 | `allowed_download_sites` | `[]` (any public site) | Only download from these sites and their subdomains, e.g. `["crealitycloud.com"]`. Leave it empty unless you know which sites your region uses: a missing one stops cloud prints. |
-| `cloud_previews` | `true` | Uploads each G-code file's thumbnail to Creality Cloud (once per picture) so the file list on the Creality Cloud website shows a picture for each file. The phone app's file manager doesn't show them yet. `false` uploads nothing. |
+| `cloud_previews` | `true` | Uploads each G-code file's thumbnail to Creality Cloud (once per picture), so the file list on the Creality Cloud website shows a picture for each file. `false` uploads nothing. |
+| `thumbnail_port` | `7128` | The phone app and the new web workbench fetch file pictures from the printer itself, as they do from Creality's own printers. The bridge serves them on `127.0.0.1` at this port, and the installer adds one nginx rule that passes `/downloads/` on to it (see **File pictures in the app** below). `0` turns it off. |
 | `mqtt_port` / `mqtt_tls` | `1883` / `false` | Creality's broker currently only offers plain MQTT on 1883, so commands and the device token are not encrypted in transit. These exist in case TLS becomes available. |
+
+### File pictures in the app
+
+Creality's phone app and new web workbench load each file's picture straight from the printer, at
+`http://<printer>/downloads/thumbnail/...`. On a Klipper printer, port 80 belongs to Mainsail or Fluidd, so the
+installer adds one small nginx rule that passes only `/downloads/` (and `/humbnail/`) on to the bridge. Mainsail
+and Fluidd work as before. The site file is backed up to `/etc/nginx/creality-bridge-backup/` first, and if nginx
+doesn't accept the change it is put back straight away. To set it up on a copy installed before this existed, or to
+take it out again:
+
+```
+sudo bash ~/CrealityBridge/bridge/bridge-thumbs-nginx.sh
+sudo bash ~/CrealityBridge/bridge/bridge-thumbs-nginx.sh --remove
+```
+
+The pictures only load where the app can reach the printer, normally on the same home network.
 
 ### Video relay security
 

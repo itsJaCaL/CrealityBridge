@@ -99,6 +99,16 @@ VIDEO_PKG_STAMP="$VENV_DIR/.crealitybridge_packages"
 
 as_user() { sudo -H -u "$CURRENT_USER" "$@"; }
 
+# Lets the Creality app fetch file pictures from the printer: one nginx rule passing /downloads/ to the bridge.
+# Never stops the install: Mainsail/Fluidd keep working whatever happens here.
+setup_picture_rule() {
+    fetch_file "bridge/bridge-thumbs-nginx.sh" "$INSTALL_DIR/bridge/bridge-thumbs-nginx.sh" || return 0
+    echo -e "${C_CYAN}--- File pictures for the Creality app (nginx) ---${C_RESET}"
+    if ! SUDO_USER="$CURRENT_USER" bash "$INSTALL_DIR/bridge/bridge-thumbs-nginx.sh" "$@"; then
+        echo -e "${C_YELLOW}[!] File pictures in the app are not set up (see above). Everything else works.${C_RESET}"
+    fi
+}
+
 url_host() {  # url_host URL -> just the host
     python3 -c 'import sys, urllib.parse
 u = sys.argv[1]
@@ -263,6 +273,7 @@ if [[ "$1" == "--finish-update" ]]; then  # used by --update
         chown -R $CURRENT_USER:$CURRENT_USER "$INSTALL_DIR/bridge"
         systemctl restart creality_bridge.service
         echo -e "${C_GREEN}[+] Bridge updated and restarted.${C_RESET}"
+        setup_picture_rule
     fi
     if [[ -f /etc/systemd/system/creality_video.service ]]; then
         # Rebuilding takes minutes on a Pi, so only do it when the packages are broken or the list changed.
@@ -283,6 +294,9 @@ print_banner
 
 if [[ "$1" == "--uninstall" ]]; then
     echo -e "${C_YELLOW}[*] Uninstalling services and removing files...${C_RESET}"
+    if [[ -f "$INSTALL_DIR/bridge/bridge-thumbs-nginx.sh" ]]; then
+        SUDO_USER="$CURRENT_USER" bash "$INSTALL_DIR/bridge/bridge-thumbs-nginx.sh" --remove || true
+    fi
     systemctl stop creality_bridge.service 2>/dev/null || true
     systemctl disable creality_bridge.service 2>/dev/null || true
     rm -f /etc/systemd/system/creality_bridge.service
@@ -534,6 +548,7 @@ EOF
     systemctl enable creality_bridge.service
     systemctl restart creality_bridge.service
     echo -e "${C_GREEN}[+] Creality Master Bridge installed and started!${C_RESET}"
+    setup_picture_rule
 fi
 
 # ==============================================================================

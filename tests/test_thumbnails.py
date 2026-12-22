@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -235,7 +236,7 @@ class Thumbnails(unittest.TestCase):
             bridge.get_web_file_array(1)
             row = bridge.get_web_file_array(1)[0]
         self.assertEqual(row["cxy_thumbnail"], OSS + "/" + KEY)
-        self.assertEqual(row["thumbnail"], "/mnt/UDISK/creality/local_gcode/original/cube.png")
+        self.assertEqual(row["thumbnail"], "/mnt/UDISK/creality/local_gcode/original/cube.gcode.png")
         self.assertEqual(row["preview"], row["thumbnail"])
 
     def test_file_list_without_picture(self):
@@ -254,6 +255,7 @@ class SwitchedOff(unittest.TestCase):
         self.assertTrue(bridge.CLOUD_PREVIEWS)  # empty config.json
 
     @mock.patch.object(bridge, "CLOUD_PREVIEWS", False)
+    @mock.patch.object(bridge, "THUMB_PORT", 0)
     def test_switched_off_sends_and_uploads_nothing(self):
         files = [{"path": "cube.gcode", "modified": 1.0, "size": 5}]
 
@@ -266,6 +268,203 @@ class SwitchedOff(unittest.TestCase):
             self.assertEqual(bridge.print_thumbnail("cube.gcode"), "")
         self.assertEqual((row["thumbnail"], row["preview"]), ("", ""))
         self.assertNotIn("cxy_thumbnail", row)
+
+
+class PicturesWithoutCloud(Thumbnails):
+    """cloud_previews off but the picture server on: pictures are still checked, nothing is uploaded."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(bridge, "CLOUD_PREVIEWS", False)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_rows_point_at_the_printer_only(self):
+        files = [{"path": "cube.gcode", "modified": META["modified"], "size": META["size"]}]
+        with mock.patch.object(bridge, "get_clean_moonraker_files", return_value=files):
+            bridge.get_web_file_array(1)
+            row = bridge.get_web_file_array(1)[0]
+        self.assertEqual(row["thumbnail"], "/mnt/UDISK/creality/local_gcode/original/cube.gcode.png")
+        self.assertNotIn("cxy_thumbnail", row)
+        self.assertEqual(self.web.cloud_calls, [])
+        self.assertEqual(self.web.oss_calls, [])
+
+    # The inherited cloud tests don't apply here.
+    test_uploads_and_returns_link = test_same_picture_is_uploaded_once = test_changed_file_is_checked_again = None
+    test_cache_survives_restart = test_refused_key_pauses_and_explains_once = None
+    test_failed_upload_waits_before_retrying = test_strange_upload_site_is_refused = None
+    test_bad_key_is_refused = test_print_status_link_and_recheck_on_new_print = test_file_list_carries_link = None
+
+
+FILES = [{"path": p, "modified": 1.0, "size": 5} for p in
+         ("cube.gcode", "parts/arm v2.gcode", "BinGlow_Lid.gcode", "a.gcode", "b.gcode", "c.gcode", "d.gcode")]
+STOCK = "/mnt/UDISK/creality/local_gcode/original/"
+
+
+class PictureRequests(unittest.TestCase):
+    """Which file a picture request from the app means. Anything not naming a listed G-code file is refused."""
+
+    def ask(self, url, printing=""):
+        with mock.patch.object(bridge, "get_clean_moonraker_files", return_value=FILES), \
+                mock.patch.object(bridge, "current_print_file", return_value=printing):
+            return bridge.picture_request_to_file(url)
+
+    def test_names_the_bridge_advertises(self):
+        self.assertEqual(self.ask("/downloads/thumbnail/" + STOCK + "cube.gcode.png"), "cube.gcode")
+        # What the new workbench really sends: the name in one encoded piece.
+        self.assertEqual(self.ask("/downloads/thumbnail/%2Fmnt%2FUDISK%2Fcreality%2Flocal_gcode%2Foriginal%2F"
+                                  "parts%2Farm%20v2.gcode.png"), "parts/arm v2.gcode")
+        self.assertEqual(self.ask("/downloads/humbnail/" + STOCK + "cube.gcode.png"), "cube.gcode")
+        self.assertEqual(self.ask("/downloads/thumbnail/humbnail/" + STOCK + "cube.gcode.png"), "cube.gcode")
+        self.assertEqual(self.ask("/humbnail/" + STOCK + "cube.gcode.png"), "cube.gcode")
+        self.assertEqual(self.ask("/downloads/thumbnail/" + STOCK + "cube.gcode.png?x=1"), "cube.gcode")
+
+    def test_older_names_without_gcode_ending(self):
+        self.assertEqual(self.ask("/downloads/thumbnail/" + STOCK + "BinGlow_Lid.png"), "BinGlow_Lid.gcode")
+        self.assertEqual(self.ask("/downloads/thumbnail/" + STOCK + "arm%20v2.png"), "parts/arm v2.gcode")
+
+    def test_current_print(self):
+        self.assertEqual(self.ask("/downloads/original/current_print_image.png", printing="cube.gcode"), "cube.gcode")
+        self.assertIsNone(self.ask("/downloads/original/current_print_image.png", printing=""))
+
+    def test_refused(self):
+        for url in ("/downloads/thumbnail/" + STOCK + "../../../etc/passwd.png",
+                    "/downloads/thumbnail/" + STOCK + "..%2F..%2Fprinter.cfg.png",
+                    "/downloads/thumbnail/%2Fmnt%2FUDISK%2Fcreality%2Flocal_gcode%2Foriginal%2F..%2Fcube.gcode.png",
+                    "/downloads/thumbnail/" + STOCK + "parts/../cube.gcode.png",
+                    "/downloads/thumbnail/" + STOCK + "parts\\..\\cube.gcode.png",
+                    "/downloads/thumbnail/" + STOCK + "cube.gcode%00.png",
+                    "/downloads/thumbnail/" + STOCK + "notlisted.gcode.png",
+                    "/downloads/thumbnail/" + STOCK + "cube.gcode",
+                    "/downloads/thumbnail/" + STOCK + ".png",
+                    "/downloads/thumbnail//etc/passwd.png",
+                    "/downloads/thumbnail/cube.gcode.png",
+                    "/downloads/video/cube.gcode.png",
+                    "/server/files/gcodes/cube.gcode",
+                    "/index.html", "/"):
+            self.assertIsNone(self.ask(url), url)
+
+
+class PictureServer(unittest.TestCase):
+    """The real HTTP server on 127.0.0.1 (no internet): pictures, CORS, preflight and 404s."""
+
+    @classmethod
+    def setUpClass(cls):
+        import socket
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        cls.patches = [mock.patch.object(bridge, "THUMB_PORT", port),
+                       mock.patch.object(bridge, "get_clean_moonraker_files", return_value=FILES),
+                       mock.patch.object(bridge, "read_picture",
+                                         side_effect=lambda name: ({}, PNG_BIG if name == "cube.gcode" else None)),
+                       mock.patch.object(bridge, "log", lambda m: None)]
+        for p in cls.patches:
+            p.start()
+        cls.server = bridge.start_thumbnail_server()
+        cls.port = port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        for p in cls.patches:
+            p.stop()
+
+    def call(self, method, path, headers=None):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request(method, path, headers=headers or {})
+            r = conn.getresponse()
+            return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+        finally:
+            conn.close()
+
+    def assert_cors(self, headers):
+        self.assertEqual(headers["access-control-allow-origin"], "*")
+        self.assertEqual(headers["access-control-allow-private-network"], "true")
+
+    def test_listens_on_loopback_only(self):
+        self.assertEqual(self.server.server_address[0], "127.0.0.1")
+
+    def test_picture(self):
+        status, headers, body = self.call("GET", "/downloads/thumbnail/%2Fmnt%2FUDISK%2Fcreality%2Flocal_gcode"
+                                                 "%2Foriginal%2Fcube.gcode.png")
+        self.assertEqual((status, headers["content-type"], body), (200, "image/png", PNG_BIG))
+        self.assert_cors(headers)
+        status, headers, body = self.call("HEAD", "/downloads/humbnail/" + STOCK + "cube.gcode.png")
+        self.assertEqual((status, headers["content-length"], body), (200, str(len(PNG_BIG)), b""))
+
+    def test_preflight(self):
+        status, headers, body = self.call("OPTIONS", "/downloads/thumbnail/" + STOCK + "cube.gcode.png", {
+            "Origin": "https://www.crealitycloud.com", "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Private-Network": "true"})
+        self.assertEqual((status, body), (204, b""))
+        self.assert_cors(headers)
+        self.assertIn("GET", headers["access-control-allow-methods"])
+
+    def test_not_found(self):
+        for path in ("/downloads/thumbnail/" + STOCK + "a.gcode.png",  # listed, but no picture inside
+                     "/downloads/thumbnail/" + STOCK + "..%2F..%2F..%2Fetc%2Fpasswd.png",
+                     "/downloads/thumbnail/" + STOCK + "missing.gcode.png", "/", "/index.html"):
+            status, headers, body = self.call("GET", path)
+            self.assertEqual(status, 404, path)
+            self.assert_cors(headers)
+            self.assertNotEqual(headers["content-type"], "image/png")
+
+    def test_read_only(self):
+        for method in ("POST", "PUT", "DELETE"):
+            self.assertEqual(self.call(method, "/downloads/thumbnail/" + STOCK + "cube.gcode.png")[0], 501, method)
+
+    def test_busy_port_is_explained_not_fatal(self):
+        logs = []
+        with mock.patch.object(bridge, "log", logs.append):
+            self.assertIsNone(bridge.start_thumbnail_server())  # same port, already taken by setUpClass
+        self.assertTrue(logs and "thumbnail_port" in logs[0])
+
+
+class AppFileList(unittest.TestCase):
+    """reqGcodeFile also gets retGcodeFileInfo2 rows with pictures, next to the old text answer."""
+
+    def setUp(self):
+        known = {"files": {f["path"]: {"modified": 1.0, "size": 5, "md5": "m" if f["path"] != "a.gcode" else ""}
+                           for f in FILES}, "urls": {"m": OSS + "/" + KEY}}
+        for p in (mock.patch.object(bridge, "THUMBS", known),
+                  mock.patch.object(bridge, "THUMB_STATE", {"loaded": True, "queue": None, "queued": set(),
+                                                            "failed": {}, "paused_until": 0, "said": set()}),
+                  mock.patch.object(bridge, "CLOUD_PREVIEWS", True), mock.patch.object(bridge, "THUMB_PORT", 7128),
+                  mock.patch.object(bridge, "get_clean_moonraker_files", return_value=FILES)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_rows(self):
+        rows = bridge.get_app_file_rows(0)
+        self.assertEqual([r["name"] for r in rows], ["cube.gcode", "parts/arm v2.gcode", "BinGlow_Lid.gcode",
+                                                     "a.gcode", "b.gcode"])
+        self.assertEqual(rows[1], {"name": "parts/arm v2.gcode", "path": "/local/parts/arm v2.gcode", "file_size": 5,
+                                   "file_create_time": 1, "create_time": 1, "custom_types": 1,
+                                   "thumbnail": "humbnail/" + STOCK + "parts/arm v2.gcode.png",
+                                   "preview": STOCK + "parts/arm v2.gcode.png", "cxy_thumbnail": OSS + "/" + KEY})
+        self.assertEqual((rows[3]["thumbnail"], rows[3]["preview"]), ("", ""))  # a.gcode has no picture
+        self.assertNotIn("cxy_thumbnail", rows[3])
+        self.assertEqual([r["name"] for r in bridge.get_app_file_rows(1)], ["c.gcode", "d.gcode"])
+        self.assertEqual(bridge.get_app_file_rows(5), [])
+        self.assertTrue(bridge.get_app_file_rows(0, 1)[0]["path"].startswith("/usb/"))
+
+    def test_rpc_reply(self):
+        sent = []
+        client = types.SimpleNamespace(publish=lambda topic, data: sent.append((topic, json.loads(data))))
+        msg = types.SimpleNamespace(topic="v1/devices/me/rpc/request/42",
+                                    payload=json.dumps({"method": "get", "params": {"reqGcodeFile": 1}}).encode())
+        with mock.patch.object(bridge, "log", lambda m: None):
+            bridge.on_message(client, None, msg)
+        attrs = [d for t, d in sent if t == "v1/devices/me/attributes"][0]
+        reply = [d for t, d in sent if t == "v1/devices/me/rpc/response/42"][0]
+        self.assertEqual([r["name"] for r in attrs["retGcodeFileInfo2"]], ["c.gcode", "d.gcode"])
+        self.assertIn("/local:c.gcode:5:1;", attrs["retGcodeFileInfo"]["fileinfo"])
+        self.assertEqual(reply["retGcodeFileInfo2"], attrs["retGcodeFileInfo2"])
+        self.assertEqual(reply["result"], reply["retGcodeFileInfo"])
 
 
 class WorkerThread(unittest.TestCase):
