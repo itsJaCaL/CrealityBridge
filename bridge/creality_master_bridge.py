@@ -860,9 +860,10 @@ def upload_thumbnail(png, md5, file_name):
     token = ACTIVE_JWT_TOKEN or JWT_TOKEN
     if not token:
         raise ThumbnailError("this bridge has no Creality Cloud sign-in key (run creality_login.py)")
-    body = {"printer": {"internalName": "", "name": PRINTER_MODEL, "type": 1},
-            # Same file name -> same id, as the stock firmware does.
-            "localPrintId": hashlib.sha256(file_name.encode("utf-8")).hexdigest()[:24],
+    # The cloud looks the printer up by internalName: a model it knows ("Ender-3 S1 Pro" works), never empty.
+    # Each request needs a new localPrintId; reusing one is refused as a "repeated operation".
+    body = {"printer": {"internalName": PRINTER_MODEL, "name": PRINTER_MODEL, "type": 1},
+            "localPrintId": uuid.uuid4().hex[:24],
             "fileName": file_name, "thumbnailMd5": md5, "type": 1}
     res = requests.post(THUMB_API, data=json.dumps(body), headers=cloud_headers(token), timeout=15)
     try:

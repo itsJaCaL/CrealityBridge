@@ -41,8 +41,8 @@ class FakeWeb:
     def __init__(self, meta=META, cloud=None, oss_status=204):
         self.meta, self.oss_status = meta, oss_status
         self.cloud = cloud if cloud is not None else {"code": 0, "msg": "ok", "result": {"id": "x", "uploadPolicy": {
-            "host": OSS, "key": KEY, "OSSAccessKeyId": "AKID", "policy": "POLICY", "Signature": "SIG",
-            "callback": "CB"}}}
+            "Host": OSS, "Key": KEY, "OSSAccessKeyId": "AKID", "Policy": "POLICY", "Signature": "SIG",
+            "Callback": "CB", "ExpireAt": 1}}}
         self.cloud_calls, self.oss_calls, self.gets = [], [], []
 
     def get(self, url, params=None, timeout=None):
@@ -116,7 +116,11 @@ class Thumbnails(unittest.TestCase):
         self.assertEqual(body["fileName"], "cube.gcode")
         self.assertEqual(body["type"], 1)
         self.assertEqual(len(body["localPrintId"]), 24)
-        self.assertEqual(set(body["printer"]), {"internalName", "name", "type"})
+        bridge.cloud_thumbnail("cube2.gcode", 5.0, 5)  # another file with the same picture: no new request
+        self.web.meta = dict(META, thumbnails=[{"width": 9, "height": 9, "relative_path": ".thumbs/cube-32x32.png"}])
+        bridge.cloud_thumbnail("cube3.gcode", 6.0, 6)
+        self.assertNotEqual(self.web.cloud_calls[1][0]["localPrintId"], body["localPrintId"])  # never reused
+        self.assertEqual(body["printer"], {"internalName": bridge.PRINTER_MODEL, "name": bridge.PRINTER_MODEL, "type": 1})
         self.assertEqual(headers["__CXY_JWTOKEN_"], "JWT-SECRET")
         fields, files = self.web.oss_calls[0]
         self.assertEqual(fields, {"key": KEY, "OSSAccessKeyId": "AKID", "policy": "POLICY",
@@ -185,14 +189,14 @@ class Thumbnails(unittest.TestCase):
             self.assertFalse(bridge.oss_host_ok(host), host)
         self.assertTrue(bridge.oss_host_ok(OSS))
         self.assertTrue(bridge.oss_host_ok(OSS + "/"))
-        self.web.cloud["result"]["uploadPolicy"]["host"] = "https://evil.example.com"
+        self.web.cloud["result"]["uploadPolicy"]["Host"] = "https://evil.example.com"
         bridge.cloud_thumbnail("cube.gcode", META["modified"], META["size"])
         self.assertEqual(self.web.oss_calls, [])
         self.assertTrue(any("unexpected upload site" in m for m in self.logs))
 
     def test_bad_key_is_refused(self):
         for key in ("", "/abs.png", "../x.png", "a/../../x.png", "x.png?y"):
-            self.web.cloud["result"]["uploadPolicy"]["key"] = key
+            self.web.cloud["result"]["uploadPolicy"]["Key"] = key
             bridge.THUMB_STATE["failed"].clear()
             bridge.cloud_thumbnail("k.gcode", 9.0, 9)
         self.assertEqual(self.web.oss_calls, [])
