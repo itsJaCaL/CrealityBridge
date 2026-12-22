@@ -179,6 +179,7 @@ Edit these and restart the bridge (`sudo systemctl restart creality_bridge.servi
 | `max_download_mb` | `1024` | Biggest cloud file the bridge will download, in MB. |
 | `max_unzipped_mb` | `4096` | Biggest size a cloud file may unzip to, in MB. Whatever the limits, a download stops before the storage drops below 100 MB free. |
 | `allowed_download_sites` | `[]` (any public site) | Only download from these sites and their subdomains, e.g. `["crealitycloud.com"]`. Leave it empty unless you know which sites your region uses: a missing one stops cloud prints. |
+| `cloud_previews` | `true` | Uploads each G-code file's thumbnail to Creality Cloud (once per picture) so the file list on the Creality Cloud website shows a picture for each file. The phone app's file manager doesn't show them yet. `false` uploads nothing. |
 | `mqtt_port` / `mqtt_tls` | `1883` / `false` | Creality's broker currently only offers plain MQTT on 1883, so commands and the device token are not encrypted in transit. These exist in case TLS becomes available. |
 
 ### Video relay security
