@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
 import json, time, requests, threading, os, sys, uuid, random, socket, subprocess, traceback, re, io, gzip, shutil, tempfile
+import ctypes, ctypes.util, ipaddress, zlib
+from urllib.parse import urljoin, urlsplit
+import urllib3
 import paho.mqtt.client as mqtt
 
 # --- CONFIGURATION ---
@@ -45,6 +48,25 @@ CASE_FAN_GCODE = str(CONFIG.get("case_fan_gcode", "") or "").strip()
 AUX_FAN_GCODE = str(CONFIG.get("aux_fan_gcode", "") or "").strip()
 # Speed % used for Creality's "Silent" speed mode.
 SILENT_SPEED_PCT = int(CONFIG.get("silent_speed_pct", 50))
+
+# Cloud downloads. The limits count real bytes, for the file as sent and again once it is unzipped.
+MB = 1024 * 1024
+MAX_DOWNLOAD_BYTES = int(CONFIG.get("max_download_mb", 1024)) * MB
+MAX_UNZIPPED_BYTES = int(CONFIG.get("max_unzipped_mb", 4096)) * MB
+MIN_FREE_BYTES = 100 * MB  # a download never leaves the storage with less than this
+MAX_REDIRECTS = 5
+TEMP_PREFIX = ".cc_dl_"
+# Other sites are only noted in the log: Creality may use different ones in each region.
+KNOWN_DOWNLOAD_SITES = ["crealitycloud.com", "crealitycloud.cn", "creality.com"]
+
+def site_list(value):
+    """allowed_download_sites -> bare lower-case host names. Takes a list or "a.com, b.com"."""
+    items = value.split(",") if isinstance(value, str) else (value or [])
+    hosts = [re.sub(r"^(https?://)?(\*\.)?", "", str(i).strip().lower()).split("/")[0] for i in items]
+    return [h for h in hosts if h]
+
+# Empty = any public https site. Otherwise only these sites and their subdomains.
+ALLOWED_DOWNLOAD_SITES = site_list(CONFIG.get("allowed_download_sites"))
 
 # Polls (about 2 s apart) Moonraker may miss before the cloud is told the printer isn't printing.
 OFFLINE_AFTER_POLLS = 3
@@ -292,10 +314,10 @@ def end_start(started):
     with START_LOCK:
         START_JOB = None
 
-def refuse_start(client, what):
-    """A print was sent while another is running or starting: ignore it and keep the current one's details."""
+def refuse_start(client, what, why="the printer is already busy with another print"):
+    """Ignore a print that can't be started, and keep the details of one that is already running or starting."""
     global CURRENT_PRINT_ID, PRINT_START_TIME, IS_DOWNLOADING, LAST_ATTR_PAYLOAD
-    log(f"[!] Ignoring {what}: the printer is already busy with another print.")
+    log(f"[!] Ignoring {what}: {why}.")
     if PREV_PRINT and time.time() - PREV_PRINT["t"] < 60:
         CURRENT_PRINT_ID, PRINT_START_TIME = PREV_PRINT["id"], PREV_PRINT["start"]
         save_state_cache()
@@ -689,38 +711,309 @@ class SendCancelled(Exception):
     pass
 
 
+class DownloadError(Exception):
+    """A cloud download that was refused or failed. The text is plain English and safe to log."""
+
+
+def is_https_link(link):
+    return str(link).strip().lower().startswith("https://")
+
+
+def is_public_ip(address):
+    """False for private, loopback, link-local and other addresses that aren't on the public internet."""
+    try:
+        ip = ipaddress.ip_address(str(address).split("%")[0])
+    except ValueError:
+        return False
+    if ip.version == 6:
+        # IPv6 forms that carry an IPv4 address inside: judge the address that is really reached.
+        inner = ip.ipv4_mapped or ip.sixtofour
+        if inner is None and ip in ipaddress.ip_network("64:ff9b::/96"):
+            inner = ipaddress.ip_address(int(ip) & 0xFFFFFFFF)
+        if inner is not None:
+            return is_public_ip(inner)
+        if ip.is_site_local:
+            return False
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
+
+
+class PublicOnlyConnection(urllib3.connection.HTTPSConnection):
+    """Checks the address actually connected to, before anything is sent. This catches a site whose
+    DNS answer changes between check_download_link() and the connection."""
+
+    def _new_conn(self):
+        sock = super()._new_conn()
+        try:
+            address = sock.getpeername()[0]
+        except OSError:
+            sock.close()
+            raise
+        if not is_public_ip(address):
+            sock.close()
+            raise DownloadError(f"the download site '{self.host}' is a private or local network address")
+        return sock
+
+
+class PublicOnlyPool(urllib3.connectionpool.HTTPSConnectionPool):
+    ConnectionCls = PublicOnlyConnection
+
+
+class PublicOnlyAdapter(requests.adapters.HTTPAdapter):
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = {"https": PublicOnlyPool}
+
+
+def download_session():
+    """A requests session that can only speak https, and only to public addresses."""
+    s = requests.Session()
+    s.trust_env = False  # a proxy would do the connecting, and the address checks would mean nothing
+    s.adapters.clear()   # drops plain http
+    s.mount("https://", PublicOnlyAdapter())
+    # Ask for the file exactly as stored: its checksum is of those bytes.
+    s.headers["Accept-Encoding"] = "identity"
+    return s
+
+
+def site_in(host, sites):
+    """True if host is one of the sites, or a subdomain of one."""
+    return any(host == s or host.endswith("." + s) for s in sites)
+
+
+def check_download_link(session, url):
+    """Raise DownloadError unless url is https, on a public address and (if set) an allowed site.
+    Used for the first link and again for every redirect. Returns (cleaned-up url, host)."""
+    if not is_https_link(url):
+        raise DownloadError("the download link is not https")
+    try:
+        # Checked in the form requests will really use, so the two can't disagree about the host.
+        url = session.prepare_request(requests.Request("GET", str(url).strip())).url
+        parts = urlsplit(url)
+        host, port = (parts.hostname or "").rstrip("."), parts.port or 443
+    except (ValueError, requests.exceptions.RequestException):
+        raise DownloadError("the download link is not a valid web address") from None
+    if not host or "\\" in parts.netloc or "@" in parts.netloc:
+        raise DownloadError("the download link is not a valid web address")
+    if ALLOWED_DOWNLOAD_SITES and not site_in(host, ALLOWED_DOWNLOAD_SITES):
+        raise DownloadError(f"the download site '{host}' is not in allowed_download_sites in config.json")
+    try:
+        found = {a[4][0] for a in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+    except (OSError, UnicodeError):
+        found = set()
+    if not found:
+        raise DownloadError(f"couldn't find the download site '{host}' (check the printer's internet and DNS)")
+    if not all(is_public_ip(a) for a in found):
+        raise DownloadError(f"the download site '{host}' is a private or local network address")
+    if not site_in(host, KNOWN_DOWNLOAD_SITES):
+        log(f"[*] Download site '{host}' is not on the bridge's known list. Carrying on.")
+    return url, host
+
+
+def open_download(session, url):
+    """GET the link, checking every redirect before following it. Returns (response, host)."""
+    for _ in range(MAX_REDIRECTS + 1):
+        url, host = check_download_link(session, url)
+        r = session.get(url, stream=True, timeout=60, allow_redirects=False)
+        target = session.get_redirect_target(r)
+        if target is None:
+            if r.status_code != 200:
+                r.close()
+                raise DownloadError(f"the download site '{host}' answered HTTP {r.status_code}")
+            return r, host
+        r.close()
+        url = urljoin(url, target)
+        log(f"[*] Download link redirects to: {safe_url(url)}")
+    raise DownloadError("the download link redirects too many times")
+
+
+# Finished downloads waiting to be copied to Moonraker: {temp file: size}. The copy needs the same space
+# again, so other downloads leave it alone. An entry stops counting once its temp file is deleted.
+SPACE_HELD = {}
+SPACE_LOCK = threading.Lock()
+
+
+def space_held():
+    """Call with SPACE_LOCK held."""
+    for p in [p for p in SPACE_HELD if not os.path.exists(p)]:
+        del SPACE_HELD[p]
+    return sum(SPACE_HELD.values())
+
+
+def write_limited(chunks, path, limit, what, cancelled):
+    """Write chunks to path, counting real bytes. Stops at limit, or before the disk gets full."""
+    total = 0
+    with open(path, "wb") as out:
+        for chunk in chunks:
+            if cancelled and cancelled():
+                raise SendCancelled()
+            total += len(chunk)
+            if total > limit:
+                raise DownloadError(f"the {what} is bigger than the {limit // MB} MB limit")
+            with SPACE_LOCK:
+                keep = MIN_FREE_BYTES + space_held()
+            if shutil.disk_usage(BASE_DIR).free - len(chunk) < keep:
+                raise DownloadError("there isn't enough free space on the printer's storage")
+            out.write(chunk)
+    return total
+
+
+def hold_space_for_upload(path):
+    """The file gets copied into Moonraker's G-code folder next: make sure it fits there."""
+    size = os.path.getsize(path)
+    free_mb = free_space_mb()
+    free = free_mb * MB if free_mb is not None else shutil.disk_usage(BASE_DIR).free
+    with SPACE_LOCK:
+        if free - size < MIN_FREE_BYTES + space_held():
+            raise DownloadError("there isn't enough free space on the printer's storage")
+        SPACE_HELD[path] = size
+
+
+CRC64_CHECK = 0x995DC9BBDF1939FA  # the published result for b"123456789"
+
+
+def python_crc64():
+    """CRC-64/XZ (the ECMA-182 polynomial, as Alibaba OSS uses) in plain Python. Slow: last resort."""
+    table = []
+    for n in range(256):
+        for _ in range(8):
+            n = (n >> 1) ^ (0xC96C5795D7870F42 if n & 1 else 0)
+        table.append(n)
+
+    def update(data, crc):
+        crc ^= 0xFFFFFFFFFFFFFFFF
+        for b in data:
+            crc = table[(crc ^ b) & 0xFF] ^ (crc >> 8)
+        return crc ^ 0xFFFFFFFFFFFFFFFF
+    return update
+
+
+def fast_crc64():
+    """The same sum from liblzma (xz), which Raspberry Pi OS, Armbian and Debian all include. None if missing."""
+    for name in ("liblzma.so.5", ctypes.util.find_library("lzma")):
+        try:
+            fn = ctypes.CDLL(name).lzma_crc64 if name else None
+        except (OSError, AttributeError):
+            continue
+        if fn is None:
+            continue
+        fn.argtypes, fn.restype = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint64], ctypes.c_uint64
+
+        def update(data, crc, fn=fn):
+            return fn(data, len(data), crc)
+        if update(b"123456789", 0) == CRC64_CHECK:
+            return update
+    return None
+
+
+def check_crc64(path, expected, cancelled=None):
+    """Compare a downloaded file with the x-oss-hash-crc64ecma header (a decimal number)."""
+    expected = str(expected or "").strip()
+    if not re.fullmatch(r"[0-9]{1,20}", expected):
+        log("[*] The download site sent no usable checksum, so the file can't be checked. Carrying on.")
+        return
+    update = fast_crc64()
+    if update is None:
+        log("[*] liblzma was not found: checking the download the slow way. A big file can take minutes.")
+        update = python_crc64()
+    crc = 0
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(MB), b""):
+            if cancelled and cancelled():
+                raise SendCancelled()
+            crc = update(chunk, crc)
+    if crc != int(expected):
+        raise DownloadError("the downloaded file is damaged (its checksum doesn't match)")
+    log("[+] Download checksum OK.")
+
+
+def unzipped_chunks(path):
+    with gzip.open(path, "rb") as src:
+        while True:
+            try:
+                chunk = src.read(MB)
+            except (EOFError, OSError, zlib.error):
+                raise DownloadError("the downloaded zip is damaged or incomplete") from None
+            if not chunk:
+                return
+            yield chunk
+
+
+def is_gzip_file(path):
+    with open(path, "rb") as f:
+        return f.read(2) == b"\x1f\x8b"
+
+
+def new_temp_file(tmp_files):
+    fd, path = tempfile.mkstemp(prefix=TEMP_PREFIX, dir=BASE_DIR)
+    os.close(fd)
+    tmp_files.append(path)
+    return path
+
+
+def remove_old_temp_files():
+    """At startup: delete downloads left behind by a power cut or a restart."""
+    for name in os.listdir(BASE_DIR):
+        if name.startswith(TEMP_PREFIX):
+            try:
+                os.remove(os.path.join(BASE_DIR, name))
+            except OSError:
+                pass
+
+
+def fetch_to_file(url, path, cancelled=None):
+    """Download url to path, byte for byte as the site sent it. Returns the reply's headers."""
+    try:
+        with download_session() as session:
+            r, host = open_download(session, url)
+            with r:
+                encoding = r.headers.get("Content-Encoding", "").strip().lower()
+                if encoding not in ("", "identity", "gzip", "x-gzip"):
+                    raise DownloadError(f"the download site '{host}' sent the file in a form the bridge can't read")
+                total = write_limited(r.raw.stream(256 * 1024, decode_content=False), path,
+                                      MAX_DOWNLOAD_BYTES, "download", cancelled)
+                # Never used as a limit, but fewer bytes than promised means the file was cut short.
+                promised = r.headers.get("Content-Length", "")
+                chunked = "chunked" in r.headers.get("Transfer-Encoding", "").lower()
+                if not total or (promised.isdigit() and not chunked and total < int(promised)):
+                    raise DownloadError("the download was empty or cut short")
+                return r.headers
+    except requests.exceptions.SSLError:
+        raise DownloadError("couldn't make a secure connection to the download site") from None
+    except (requests.exceptions.Timeout, urllib3.exceptions.TimeoutError):
+        raise DownloadError("the download site took too long to answer") from None
+    except urllib3.exceptions.ProtocolError:
+        raise DownloadError("the connection dropped, so the download was cut short") from None
+    except (requests.exceptions.RequestException, urllib3.exceptions.HTTPError) as e:
+        raise DownloadError(f"the connection to the download site failed ({type(e).__name__})") from None
+
+
 def download_cloud_gcode(url, tmp_files, on_progress=None, wanted_name="", cancelled=None):
     """Download a Creality Cloud G-code (gzipped or not) next to the bridge and pick its file name.
     Returns (gcode_path, file_name). Every temp file made is added to tmp_files for the caller to delete.
+    Raises DownloadError if the link isn't safe, the file is too big or it arrived damaged.
     Streams to disk (not /tmp, which can be RAM-backed) so large prints fit on 1 GB boards."""
     log(f"[*] Downloading Cloud G-code: {safe_url(url)}")
-    fd, raw_path = tempfile.mkstemp(prefix=".cc_dl_", dir=BASE_DIR)
-    tmp_files.append(raw_path)
-    with os.fdopen(fd, "wb") as out, requests.get(url, stream=True, timeout=60) as r:
-        r.raise_for_status()
-        if not wanted_name:
-            # Cloud files carry their real name (what Creality Print/the plugin called it) here.
-            cd = r.headers.get("Content-Disposition", "")
-            m = re.search(r"filename\*=UTF-8''([^;]+)", cd, re.I) or re.search(r'filename="?([^";]+)"?', cd, re.I)
-            if m:
-                wanted_name = requests.utils.unquote(m.group(1).strip())
-        for chunk in r.iter_content(chunk_size=1024 * 1024):
-            if cancelled and cancelled():
-                raise SendCancelled()
-            out.write(chunk)
+    gcode_path = new_temp_file(tmp_files)
+    headers = fetch_to_file(url, gcode_path, cancelled)
+    if not wanted_name:
+        # Cloud files carry their real name (what Creality Print/the plugin called it) here.
+        cd = headers.get("Content-Disposition", "")
+        m = re.search(r"filename\*=UTF-8''([^;]+)", cd, re.I) or re.search(r'filename="?([^";]+)"?', cd, re.I)
+        if m:
+            wanted_name = requests.utils.unquote(m.group(1).strip())
+    check_crc64(gcode_path, headers.get("x-oss-hash-crc64ecma"), cancelled)
     if on_progress:
         on_progress(50)
 
-    gcode_path = raw_path
-    with open(raw_path, "rb") as f:
-        is_gzip = f.read(2) == b"\x1f\x8b"
-    if is_gzip:
-        fd, gcode_path = tempfile.mkstemp(prefix=".cc_dl_", dir=BASE_DIR)
-        tmp_files.append(gcode_path)
-        with gzip.open(raw_path, "rb") as src, os.fdopen(fd, "wb") as dst:
-            shutil.copyfileobj(src, dst, 1024 * 1024)
-        os.remove(raw_path)
-        tmp_files.remove(raw_path)
+    # Twice at most: a .gz file can also have been gzipped for the transfer.
+    for _ in range(2):
+        if not is_gzip_file(gcode_path):
+            break
+        zipped, gcode_path = gcode_path, new_temp_file(tmp_files)
+        write_limited(unzipped_chunks(zipped), gcode_path, MAX_UNZIPPED_BYTES, "unzipped file", cancelled)
+        os.remove(zipped)
+        tmp_files.remove(zipped)
+    hold_space_for_upload(gcode_path)
 
     real_name = os.path.basename(str(wanted_name or "")).strip().replace(" ", "_")
     if not real_name:
@@ -875,6 +1168,9 @@ def save_cloud_gcode(url, wanted_name=""):
     except SendCancelled:
         job.update(state=3)
         log("[*] Send cancelled.")
+    except DownloadError as e:
+        job.update(state=3)
+        log(f"[-] The file was not saved to the printer: {e}.")
     except Exception as e:
         job.update(state=3)
         log(f"[-] Save to printer failed: {redact_url_in(str(e))}")
@@ -1165,7 +1461,7 @@ def on_message(client, userdata, msg):
                     elif key == "parseGCode" and str(params.get("isOnlySend", 0)) == "1":
                         # Creality Print's "Send" (and the Cloud Uploader's Send to Printer): download the
                         # file into the printer's files and never print it. Progress via queryParseGCode.
-                        if str(val).startswith("https://"):
+                        if is_https_link(val):
                             SEND_JOBS[safe_url(val)] = {"state": 1, "progress": 0, "t": time.time()}
                             threading.Thread(target=save_cloud_gcode, args=(str(val),), daemon=True).start()
                             rpc_reply.update({"parseGCode": str(val), "state": 1})
@@ -1173,7 +1469,11 @@ def on_message(client, userdata, msg):
                             log("[-] Ignoring parseGCode send without an https link.")
                             rpc_reply.update({"parseGCode": str(val), "state": 3})
 
-                    elif key == "print" and str(val).startswith("http"):
+                    elif key == "print" and str(val).strip().lower().startswith("http"):
+                        if not is_https_link(val):
+                            refuse_start(client, "a cloud print", "the download link is not https")
+                            rpc_reply["error"] = "download link is not https"
+                            continue
                         job = begin_start()
                         if job is None:
                             refuse_start(client, "a cloud print")
@@ -1231,6 +1531,8 @@ def on_message(client, userdata, msg):
                                     started = True
                             except SendCancelled:
                                 log("[*] Print cancelled before it started.")
+                            except DownloadError as de:
+                                log(f"[-] The print was not started: {de}.")
                             except Exception as de:
                                 log(f"[-] Download/Upload Error: {redact_url_in(str(de))}")
                             finally:
@@ -1242,6 +1544,9 @@ def on_message(client, userdata, msg):
                                         os.remove(p)
                                     except OSError:
                                         pass
+                                if not started:
+                                    # Don't leave a half-done download on the app's screen.
+                                    client.publish("v1/devices/me/telemetry", json.dumps({"dProgress": 0}))
                         threading.Thread(target=download_and_print, args=(str(val),), daemon=True).start()
 
                     elif key == "pause":
@@ -1325,6 +1630,7 @@ def on_message(client, userdata, msg):
 def main():
     global CURRENT_PRINT_ID, PRINT_START_TIME, CLOUD_PRINT_URL, IS_DOWNLOADING, DOWNLOAD_LOCK_TIME, LAST_LOGGED_STATE, LAST_ATTR_PAYLOAD
     load_state_cache()
+    remove_old_temp_files()
     imported = import_cloud_device()
     if TB_TOKEN.startswith("CC_") and not JWT_TOKEN:
         log("[!] This bridge has not been signed in to Creality Cloud yet, so the cloud will refuse it. Run:")

@@ -176,6 +176,9 @@ Edit these and restart the bridge (`sudo systemctl restart creality_bridge.servi
 | `aux_fan_gcode` | `""` (slider does nothing) | Same for the **auxiliary fan** slider. |
 | `silent_speed_pct` | `50` | Speed % for Creality's **Silent** speed mode. |
 | `cfs_mode` | `auto` | `auto` shows a Happy Hare MMU to the cloud as CFS slots and applies the slot mapping of multi-colour prints. `off` disables it. |
+| `max_download_mb` | `1024` | Biggest cloud file the bridge will download, in MB. |
+| `max_unzipped_mb` | `4096` | Biggest size a cloud file may unzip to, in MB. Whatever the limits, a download stops before the storage drops below 100 MB free. |
+| `allowed_download_sites` | `[]` (any public site) | Only download from these sites and their subdomains, e.g. `["crealitycloud.com"]`. Leave it empty unless you know which sites your region uses: a missing one stops cloud prints. |
 | `mqtt_port` / `mqtt_tls` | `1883` / `false` | Creality's broker currently only offers plain MQTT on 1883, so commands and the device token are not encrypted in transit. These exist in case TLS becomes available. |
 
 ### Video relay security
