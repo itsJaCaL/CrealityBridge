@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 import json, time, requests, threading, os, sys, uuid, random, socket, subprocess, traceback, re, io, gzip, shutil, tempfile
 import ctypes, ctypes.util, ipaddress, zlib, hashlib
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, unquote
 import urllib3
 import paho.mqtt.client as mqtt
 
@@ -877,6 +877,25 @@ def get_paged_files(page_idx, origin=0):
         return {"tf": origin, "fileinfo": fileinfo_str, "pageindex": page_idx}
     return {"tf": origin, "fileinfo": "", "pageindex": page_idx}
 
+def get_app_file_rows(page_idx, origin=0):
+    """reqGcodeFile's newer answer (retGcodeFileInfo2): the same page as get_paged_files, as rows with pictures."""
+    clean_files = get_clean_moonraker_files()
+    page = clean_files[page_idx * 5:page_idx * 5 + 5] if page_idx >= 0 else []
+    path_prefix = "/usb" if origin == 1 else "/local"
+    rows = []
+    for f in page:
+        safe_name = sanitize_filename(f.get("path", ""))
+        fsize, fdate = int(f.get("size", 0)), int(f.get("modified", 0))
+        local_pic, thumb = file_pictures(f.get("path", ""), f.get("modified", 0), f.get("size", 0))
+        row = {"name": safe_name, "path": f"{path_prefix}/{safe_name}", "file_size": fsize,
+               "file_create_time": fdate, "create_time": fdate, "custom_types": 1,
+               # Creality's printers write this one as "humbnail/<picture name>" (sic).
+               "thumbnail": ("humbnail/" + local_pic) if local_pic else "", "preview": local_pic}
+        if thumb:
+            row["cxy_thumbnail"] = thumb
+        rows.append(row)
+    return rows
+
 def get_web_file_array(page_num_1based, origin=0):
     clean_files = get_clean_moonraker_files()
     page_size = 10
@@ -890,11 +909,10 @@ def get_web_file_array(page_num_1based, origin=0):
         safe_name = sanitize_filename(f.get("path", ""))
         fsize = int(f.get("size", 0))
         fdate = int(f.get("modified", 0))
-        # Picture for the app: a Creality Cloud link once uploaded, else "" (it is uploaded in the background).
-        # Like Creality's own printers, the link goes in cxy_thumbnail, and thumbnail/preview hold the printer-side
-        # name of the picture (the app seems to use them only to know there is one).
-        thumb = cloud_thumbnail(f.get("path", ""), f.get("modified", 0), f.get("size", 0))
-        local_pic = f"/mnt/UDISK/creality/local_gcode/original/{os.path.splitext(os.path.basename(safe_name))[0]}.png" if thumb else ""
+        # Pictures, laid out like Creality's own printers: cxy_thumbnail is the Creality Cloud link (the website
+        # uses it), thumbnail/preview the printer-side picture name (the app and new workbench fetch that from
+        # the printer: see the picture server below). "" until the picture has been checked in the background.
+        local_pic, thumb = file_pictures(f.get("path", ""), f.get("modified", 0), f.get("size", 0))
         row = {
             # The app sends "path" back verbatim as opGcodeFile when you press print,
             # so it must be the full path, not just the folder.
@@ -916,6 +934,12 @@ def get_web_file_array(page_num_1based, origin=0):
 # Tested 22 Dec 2026 on Larry (Ender-3 S1 Pro): the pictures show in Creality Cloud's website (device page,
 # Local File tab), but not in the phone app's file manager. "cloud_previews": false turns uploads off.
 CLOUD_PREVIEWS = bool(CONFIG.get("cloud_previews", True))
+# The phone app and the new web workbench don't use the cloud link: like with Creality's own printers, they fetch
+# http://<printer>/downloads/thumbnail/<picture name> from the printer itself. The bridge answers those on
+# 127.0.0.1:<thumbnail_port>, and nginx (Mainsail/Fluidd own port 80) passes /downloads/ on to it:
+# see bridge-thumbs-nginx.sh. 0 = off.
+THUMB_PORT = int(CONFIG.get("thumbnail_port", 7128) or 0)
+STOCK_PICTURE_DIR = "/mnt/UDISK/creality/local_gcode/original"  # the picture name Creality's printers use
 THUMB_CACHE_PATH = os.path.join(BASE_DIR, "thumb_cache.json")
 THUMB_API = "https://api.crealitycloud.com/api/cxy/v2/device/user/localPrint"
 THUMB_MAX_BYTES = 2 * MB
@@ -969,27 +993,45 @@ def save_thumb_cache():
     except Exception as e:
         log(f"[-] Print previews: could not save {os.path.basename(THUMB_CACHE_PATH)} ({e}).")
 
-def cloud_thumbnail(path, modified=None, size=None):
-    """Creality Cloud link for this G-code file's picture, or "" if there isn't one yet.
-    Never waits: when the picture is unknown or the file changed, it is queued for upload."""
+def thumbs_wanted():
+    return CLOUD_PREVIEWS or THUMB_PORT > 0
+
+def known_picture(path, modified=None, size=None):
+    """What is known about this file's picture: {"md5": "" when it has none, "url": cloud link or ""}, or None
+    while it is still being checked. Never waits: an unknown or changed file is queued for the background thread."""
     path = sanitize_filename(path)
-    if not path or not CLOUD_PREVIEWS:
-        return ""
+    if not path or not thumbs_wanted():
+        return None
     load_thumb_cache()
     with THUMB_LOCK:
         known = THUMBS["files"].get(path)
         url = THUMBS["urls"].get(known.get("md5", "")) if known else None
     changed = known is None or (modified is not None and known.get("modified") != modified) or \
         (size is not None and known.get("size") != size)
-    if changed or (known.get("md5") and not url):
+    if changed or (CLOUD_PREVIEWS and known.get("md5") and not url):
         queue_thumbnail(path)
-    return "" if changed else (url or "")
+    if changed:
+        return None
+    return {"md5": known.get("md5", ""), "url": (url or "") if CLOUD_PREVIEWS else ""}
+
+def cloud_thumbnail(path, modified=None, size=None):
+    """Creality Cloud link for this G-code file's picture, or "" if there isn't one (yet)."""
+    known = known_picture(path, modified, size)
+    return known["url"] if known else ""
+
+def file_pictures(path, modified=None, size=None):
+    """(printer-side picture name, Creality Cloud link) for a file-list row; each "" when there is none (yet)."""
+    known = known_picture(path, modified, size)
+    if not known or not known["md5"] or not (THUMB_PORT or known["url"]):
+        return "", known["url"] if known else ""
+    # The whole file path, folders and .gcode ending included, so the picture server finds the file again.
+    return f"{STOCK_PICTURE_DIR}/{sanitize_filename(path)}.png", known["url"]
 
 def print_thumbnail(filename):
     """Picture link for the file being printed. Each new print checks the file again, in case it was
     re-sliced under the same name (an unchanged picture is matched by MD5, not uploaded again)."""
     path = sanitize_filename(filename)
-    if not path or not CLOUD_PREVIEWS:
+    if not path or not thumbs_wanted():
         return ""
     if THUMB_STATE.get("printing") != path:
         THUMB_STATE["printing"] = path
@@ -1047,29 +1089,36 @@ def pick_thumbnail(meta):
             best = (area, rel)
     return best[1] if best else None
 
-def make_thumbnail(path):
-    """Read the file's picture from Moonraker and make sure Creality Cloud has it."""
+def read_picture(path):
+    """(Moonraker metadata, PNG bytes of the file's largest picture, or None when it has none)."""
     res = requests.get(f"{MOONRAKER}/server/files/metadata", params={"filename": path}, timeout=5)
     if res.status_code != 200:
         raise ThumbnailError(f"Moonraker has no details for this file (HTTP {res.status_code})")
     meta = res.json().get("result") or {}
-    entry = {"modified": meta.get("modified"), "size": meta.get("size"), "md5": ""}
     rel = pick_thumbnail(meta)
-    if rel:
-        folder = os.path.dirname(path)
-        png_path = f"{folder}/{rel}" if folder else rel
-        img = requests.get(f"{MOONRAKER}/server/files/gcodes/{png_path}", timeout=5)
-        if img.status_code != 200:
-            raise ThumbnailError(f"Moonraker could not send the picture (HTTP {img.status_code})")
-        png = img.content
-        if len(png) > THUMB_MAX_BYTES:
-            raise ThumbnailError(f"the picture is too big ({len(png) // 1024} KB)")
-        if not png.startswith(PNG_SIGNATURE):
-            raise ThumbnailError("the picture is not a PNG file")
+    if not rel:
+        return meta, None
+    folder = os.path.dirname(path)
+    png_path = f"{folder}/{rel}" if folder else rel
+    img = requests.get(f"{MOONRAKER}/server/files/gcodes/{png_path}", timeout=5)
+    if img.status_code != 200:
+        raise ThumbnailError(f"Moonraker could not send the picture (HTTP {img.status_code})")
+    png = img.content
+    if len(png) > THUMB_MAX_BYTES:
+        raise ThumbnailError(f"the picture is too big ({len(png) // 1024} KB)")
+    if not png.startswith(PNG_SIGNATURE):
+        raise ThumbnailError("the picture is not a PNG file")
+    return meta, png
+
+def make_thumbnail(path):
+    """Read the file's picture from Moonraker, note it, and (with cloud_previews) make sure Creality Cloud has it."""
+    meta, png = read_picture(path)
+    entry = {"modified": meta.get("modified"), "size": meta.get("size"), "md5": ""}
+    if png:
         entry["md5"] = hashlib.md5(png).hexdigest()
         with THUMB_LOCK:
             url = THUMBS["urls"].get(entry["md5"])
-        if not url:
+        if CLOUD_PREVIEWS and not url:
             url = upload_thumbnail(png, entry["md5"], os.path.basename(path))
             with THUMB_LOCK:
                 THUMBS["urls"][entry["md5"]] = url
@@ -1081,6 +1130,117 @@ def make_thumbnail(path):
         THUMBS["files"].pop(path, None)
         THUMBS["files"][path] = entry
     save_thumb_cache()
+
+def current_print_file():
+    try:
+        res = requests.get(f"{MOONRAKER}/printer/objects/query?print_stats", timeout=2)
+        return res.json()["result"]["status"]["print_stats"].get("filename", "") or ""
+    except Exception:
+        return ""
+
+def picture_request_to_file(raw_path):
+    """URL path the app asks the printer for -> the G-code file (relative to the gcodes root) whose picture it
+    wants, or None. Only names of files Moonraker lists are accepted, so nothing else can be read."""
+    p = unquote(urlsplit(raw_path).path)
+    if p == "/downloads/original/current_print_image.png":
+        name = sanitize_filename(current_print_file())
+        return name or None
+    for prefix in ("/downloads/thumbnail/", "/downloads/humbnail/", "/humbnail/"):
+        if p.startswith(prefix):
+            p = p[len(prefix):]
+            break
+    else:
+        return None
+    if p.startswith("humbnail/"):
+        p = p[len("humbnail/"):]
+    p = "/" + p.lstrip("/")
+    if not p.startswith(STOCK_PICTURE_DIR + "/") or not p.lower().endswith(".png"):
+        return None
+    name = p[len(STOCK_PICTURE_DIR) + 1:-4]
+    if not name or "\\" in name or "\x00" in name or any(part in ("", ".", "..") for part in name.split("/")):
+        return None
+    files = [sanitize_filename(f.get("path", "")) for f in get_clean_moonraker_files()]
+    if name in files:
+        return name
+    # Older picture names: the file name without its .gcode ending, and maybe without its folder.
+    for f in files:
+        if os.path.splitext(f)[0] == name or ("/" not in name and os.path.splitext(os.path.basename(f))[0] == name):
+            return f
+    return None
+
+def picture_for_request(raw_path):
+    """PNG bytes to answer the app with, or None (-> 404)."""
+    name = picture_request_to_file(raw_path)
+    if not name:
+        return None
+    try:
+        return read_picture(name)[1]
+    except ThumbnailError:
+        return None
+
+def start_thumbnail_server():
+    """Serve the files' pictures to the app on 127.0.0.1:THUMB_PORT, read-only, in a background thread."""
+    if THUMB_PORT <= 0:
+        return None
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class PictureHandler(BaseHTTPRequestHandler):
+        server_version = "CrealityBridge"
+
+        def log_message(self, fmt, *args):
+            pass  # one line per picture would flood the log
+
+        def send_cors(self):
+            # The app/workbench page is on crealitycloud.com and asks a printer on the home network.
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "*")
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_cors()
+            self.send_header("Access-Control-Max-Age", "600")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self, body=True):
+            try:
+                png = picture_for_request(self.path)
+            except Exception as e:
+                thumb_say_once("server:" + type(e).__name__,
+                               f"[-] Picture server: could not read a picture ({type(e).__name__}).")
+                png = None
+            if png:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "max-age=300")
+            else:
+                png = b"Not found"
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain")
+            self.send_cors()
+            self.send_header("Content-Length", str(len(png)))
+            self.end_headers()
+            if body:
+                self.wfile.write(png)
+
+        def do_HEAD(self):
+            self.do_GET(body=False)
+
+    class PictureServer(ThreadingHTTPServer):
+        allow_reuse_address = os.name != "nt"  # on Windows it would let two programs share the port
+
+    try:
+        server = PictureServer(("127.0.0.1", THUMB_PORT), PictureHandler)
+    except OSError as e:
+        log(f"[-] Picture server: port {THUMB_PORT} is not free ({e}). The app won't show file pictures; "
+            f"set another \"thumbnail_port\" in config.json. Everything else works.")
+        return None
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, name="pictures", daemon=True).start()
+    log(f"[*] Picture server for the Creality app on 127.0.0.1:{THUMB_PORT}.")
+    return server
 
 def cloud_headers(token):
     req_id = "Raspberry" + str(int(time.time()) % 10000) + "10" + str(int(random.random() * 89999 + 10000))
@@ -1837,10 +1997,13 @@ def on_message(client, userdata, msg):
                         try:
                             v = int(val)
                             f_info = get_paged_files(v & 0xFFFF, v >> 16)
+                            rows = get_app_file_rows(v & 0xFFFF, v >> 16)
                         except Exception:
-                            f_info = {"tf": 0, "fileinfo": "", "pageindex": 0}
-                        client.publish("v1/devices/me/attributes", json.dumps({"retGcodeFileInfo": f_info}))
-                        rpc_reply.update({"retGcodeFileInfo": f_info, "result": f_info})
+                            f_info, rows = {"tf": 0, "fileinfo": "", "pageindex": 0}, []
+                        # retGcodeFileInfo2: the same page as rows with pictures, as Creality's own printers send.
+                        client.publish("v1/devices/me/attributes", json.dumps({"retGcodeFileInfo": f_info,
+                                                                               "retGcodeFileInfo2": rows}))
+                        rpc_reply.update({"retGcodeFileInfo": f_info, "retGcodeFileInfo2": rows, "result": f_info})
 
                     elif key == "setFeedratePct":
                         val_int = int(val)
@@ -2188,6 +2351,7 @@ def main():
     global CURRENT_PRINT_ID, PRINT_START_TIME, CLOUD_PRINT_URL, IS_DOWNLOADING, DOWNLOAD_LOCK_TIME, LAST_LOGGED_STATE, LAST_ATTR_PAYLOAD
     load_state_cache()
     remove_old_temp_files()
+    start_thumbnail_server()
     imported = import_cloud_device()
     if TB_TOKEN.startswith("CC_") and not JWT_TOKEN:
         log("[!] This bridge has not been signed in to Creality Cloud yet, so the cloud will refuse it. Run:")
