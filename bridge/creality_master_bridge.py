@@ -677,6 +677,9 @@ def get_web_file_array(page_num_1based, origin=0):
 # sends the picture's link with the file list and the print status. Everything runs in one background thread,
 # so a slow or failed upload never holds up a print or a reply. Pictures are remembered by MD5 in
 # thumb_cache.json, so the same picture is never uploaded twice.
+# Off by default: tested on 22 Dec 2026, the Creality app showed no file pictures for an Ender (Larry) even with
+# every picture uploaded and sent the way Creality's own printers send them. Turn on with "cloud_previews": true.
+CLOUD_PREVIEWS = bool(CONFIG.get("cloud_previews", False))
 THUMB_CACHE_PATH = os.path.join(BASE_DIR, "thumb_cache.json")
 THUMB_API = "https://api.crealitycloud.com/api/cxy/v2/device/user/localPrint"
 THUMB_MAX_BYTES = 2 * MB
@@ -734,7 +737,7 @@ def cloud_thumbnail(path, modified=None, size=None):
     """Creality Cloud link for this G-code file's picture, or "" if there isn't one yet.
     Never waits: when the picture is unknown or the file changed, it is queued for upload."""
     path = sanitize_filename(path)
-    if not path:
+    if not path or not CLOUD_PREVIEWS:
         return ""
     load_thumb_cache()
     with THUMB_LOCK:
@@ -750,7 +753,7 @@ def print_thumbnail(filename):
     """Picture link for the file being printed. Each new print checks the file again, in case it was
     re-sliced under the same name (an unchanged picture is matched by MD5, not uploaded again)."""
     path = sanitize_filename(filename)
-    if not path:
+    if not path or not CLOUD_PREVIEWS:
         return ""
     if THUMB_STATE.get("printing") != path:
         THUMB_STATE["printing"] = path

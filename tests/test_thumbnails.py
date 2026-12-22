@@ -74,6 +74,7 @@ class Thumbnails(unittest.TestCase):
             mock.patch.object(bridge, "THUMB_STATE", {"loaded": True, "queue": None, "queued": set(),
                                                       "failed": {}, "paused_until": 0, "said": set()}),
             mock.patch.object(bridge, "ACTIVE_JWT_TOKEN", "JWT-SECRET"),
+            mock.patch.object(bridge, "CLOUD_PREVIEWS", True),
             # Run the queued work straight away instead of in the background thread.
             mock.patch.object(bridge, "queue_thumbnail", self.run_now),
         ]
@@ -246,6 +247,22 @@ class Thumbnails(unittest.TestCase):
         self.assertEqual((row["thumbnail"], row["preview"]), ("", ""))
         self.assertNotIn("cxy_thumbnail", row)
         self.assertEqual(row["path"], "/local/sub/plain.gcode")
+
+
+class SwitchedOff(unittest.TestCase):
+    def test_off_by_default_sends_and_uploads_nothing(self):
+        self.assertFalse(bridge.CLOUD_PREVIEWS)  # empty config.json
+        files = [{"path": "cube.gcode", "modified": 1.0, "size": 5}]
+
+        def no_web(*a, **k):
+            raise AssertionError("no web request expected")
+        with mock.patch.object(bridge, "get_clean_moonraker_files", return_value=files), \
+                mock.patch.object(bridge.requests, "get", no_web), mock.patch.object(bridge.requests, "post", no_web), \
+                mock.patch.object(bridge, "queue_thumbnail", no_web):
+            row = bridge.get_web_file_array(1)[0]
+            self.assertEqual(bridge.print_thumbnail("cube.gcode"), "")
+        self.assertEqual((row["thumbnail"], row["preview"]), ("", ""))
+        self.assertNotIn("cxy_thumbnail", row)
 
 
 class WorkerThread(unittest.TestCase):
