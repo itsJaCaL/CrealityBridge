@@ -250,8 +250,11 @@ class Thumbnails(unittest.TestCase):
 
 
 class SwitchedOff(unittest.TestCase):
-    def test_off_by_default_sends_and_uploads_nothing(self):
-        self.assertFalse(bridge.CLOUD_PREVIEWS)  # empty config.json
+    def test_on_by_default(self):
+        self.assertTrue(bridge.CLOUD_PREVIEWS)  # empty config.json
+
+    @mock.patch.object(bridge, "CLOUD_PREVIEWS", False)
+    def test_switched_off_sends_and_uploads_nothing(self):
         files = [{"path": "cube.gcode", "modified": 1.0, "size": 5}]
 
         def no_web(*a, **k):

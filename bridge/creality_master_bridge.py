@@ -677,9 +677,9 @@ def get_web_file_array(page_num_1based, origin=0):
 # sends the picture's link with the file list and the print status. Everything runs in one background thread,
 # so a slow or failed upload never holds up a print or a reply. Pictures are remembered by MD5 in
 # thumb_cache.json, so the same picture is never uploaded twice.
-# Off by default: tested on 22 Dec 2026, the Creality app showed no file pictures for an Ender (Larry) even with
-# every picture uploaded and sent the way Creality's own printers send them. Turn on with "cloud_previews": true.
-CLOUD_PREVIEWS = bool(CONFIG.get("cloud_previews", False))
+# Tested 22 Dec 2026 on Larry (Ender-3 S1 Pro): the pictures show in Creality Cloud's website (device page,
+# Local File tab), but not in the phone app's file manager. "cloud_previews": false turns uploads off.
+CLOUD_PREVIEWS = bool(CONFIG.get("cloud_previews", True))
 THUMB_CACHE_PATH = os.path.join(BASE_DIR, "thumb_cache.json")
 THUMB_API = "https://api.crealitycloud.com/api/cxy/v2/device/user/localPrint"
 THUMB_MAX_BYTES = 2 * MB
