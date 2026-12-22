@@ -372,7 +372,8 @@ def get_mmu_gates():
     """Gates of a Happy Hare MMU as [{gate, loaded, material, color, name, vendor}]; [] if none."""
     if CFS_MODE == "off":
         return []
-    fields = "num_gates,gate_status,gate_color,gate_material,gate_filament_name,gate_vendor,gate_temperature,gate,filament"
+    fields = ("num_gates,gate_status,gate_color,gate_material,gate_filament_name,gate_vendor,gate_temperature,gate,filament,"
+              "endless_spool_enabled,endless_spool_groups")
     try:
         res = requests.get(f"{MOONRAKER}/printer/objects/query?mmu={fields}", timeout=3)
         mmu = (res.json().get("result", {}).get("status", {}) or {}).get("mmu") or {}
@@ -386,6 +387,7 @@ def get_mmu_gates():
         arr = mmu.get(key) or []
         return arr[i] if i < len(arr) and arr[i] is not None else default
 
+    endless = bool(mmu.get("endless_spool_enabled"))
     gates = []
     for g in range(count):
         material = str(at("gate_material", g)).strip()
@@ -393,7 +395,8 @@ def get_mmu_gates():
         gates.append({"gate": g, "loaded": status > 0, "material": material,
                       "color": hh_color(at("gate_color", g)),
                       "name": str(at("gate_filament_name", g)).strip(), "vendor": str(at("gate_vendor", g)).strip(),
-                      "temp": int(at("gate_temperature", g, 0) or 0), "selected": loaded_now and g == current})
+                      "temp": int(at("gate_temperature", g, 0) or 0), "selected": loaded_now and g == current,
+                      "group": at("endless_spool_groups", g, g), "endless": endless})
     return gates
 
 _CFS_PRESENCE = {"t": 0, "attrs": {}}
@@ -442,9 +445,13 @@ def build_cfs_list(gates):
     # cfsName/type "MF003" = a standard CFS; the phone app needs the model code to draw the boxes.
     # Types matter: the phone app (Dart) casts strictly, so "selected"/"attach" must be true/false and
     # "otherCfs" a string (or absent). One wrong type and it drops the whole list and shows its CFS ad.
-    return {"cfsList": boxes, "cfsName": "MF003", "autoRefill": 0,
-            "rackFilament": {"cId": "T0A", "filamentType": "", "filamentsColor": "", "attach": False,
-                             "filamentProgress": 0, "state": 0, "rfidState": 0, "selected": False, "editStatus": 0}}
+    reply = {"cfsList": boxes, "cfsName": "MF003", "autoRefill": 1 if any(g.get("endless") for g in gates) else 0,
+             "rackFilament": {"cId": "T0A", "filamentType": "", "filamentsColor": "", "attach": False,
+                              "filamentProgress": 0, "state": 0, "rfidState": 0, "selected": False, "editStatus": 0}}
+    groups = endless_groups_for_app(gates)
+    if groups:
+        reply["same_material"] = groups
+    return reply
 
 def build_slot_info(gates, slot):
     """Reply to {"cId": "T1A"}: the details Creality Print shows for one slot."""
@@ -474,6 +481,235 @@ def build_boxs_info(gates):
                          "minTemp": max(0, temp - 20) if temp else 190, "maxTemp": temp + 20 if temp else 230})
         boxes.append({"id": b + 1, "state": 1, "type": 0, "humidity": 0, "temp": 0, "materials": mats})
     return {"materialBoxs": boxes}
+
+# --- CFS buttons in the app (slot edit, load/unload, auto refill) -> Happy Hare ---
+SPOOL_HOLDER_SLOTS = ("R1A", "T0A")      # the external spool holder, depending on the printer profile
+SLOT_EDIT_FIELDS = ("filamentType", "filamentsColor", "name", "cBrandName", "nozzleTempMin", "nozzleTempMax")
+FEED_LOCK = threading.Lock()              # one load/unload at a time
+_KLIPPER_OBJECTS = {"t": 0, "names": set()}
+
+def endless_groups_for_app(gates):
+    """Happy Hare EndlessSpool groups with 2 or more gates, in the app's same_material layout:
+    [material, colour, [slots], material]."""
+    groups = {}
+    for g in gates:
+        groups.setdefault(g.get("group", g["gate"]), []).append(g)
+    out = []
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        first = next((m for m in members if m["loaded"]), members[0])
+        out.append([first["material"], "#FF" + (first["color"] or "FFFFFF"),
+                    [gate_to_slot(m["gate"]) for m in members], first["material"]])
+    return out
+
+def endless_groups_from_app(groups, num_gates):
+    """The app's same_material groups -> one EndlessSpool group number per gate (Happy Hare GROUPS=).
+    Gates not in any group get a group of their own."""
+    out = list(range(num_gates))
+    for grp in groups if isinstance(groups, list) else []:
+        slots = grp[2] if isinstance(grp, list) and len(grp) > 2 and isinstance(grp[2], list) else []
+        gates = sorted({g for g in (slot_to_gate(s) for s in slots) if g is not None and 0 <= g < num_gates})
+        if len(gates) >= 2:
+            for g in gates:
+                out[g] = gates[0]
+    return out
+
+def app_color(value):
+    """App colour ("#3366FF", "#FF3366FF" with alpha first, or "#03366ff") -> 'rrggbb', or ''."""
+    v = str(value or "").strip().lstrip("#")
+    return v[-6:].lower() if re.fullmatch(r"[0-9a-fA-F]{6,8}", v) else ""
+
+def safe_text(value, limit=40):
+    """Filament name or brand, cut down to characters that are safe inside a quoted G-code value."""
+    return re.sub(r"\s+", " ", re.sub(r"[^A-Za-z0-9 ._()+\-]", "", str(value or ""))).strip()[:limit]
+
+def gate_map_command(params, num_gates):
+    """The app's slot edit -> MMU_GATE_MAP for that gate, or None if there is nothing usable in it."""
+    gate = slot_to_gate(params.get("cId"))
+    if gate is None or not 0 <= gate < num_gates:
+        return None
+    parts = [f"MMU_GATE_MAP GATE={gate}"]
+    material = re.sub(r"[^A-Za-z0-9+_\-]", "", str(params.get("filamentType") or ""))[:20]
+    if material:
+        parts.append(f"MATERIAL={material.upper()}")
+    color = app_color(params.get("filamentsColor"))
+    if color:
+        parts.append(f"COLOR={color}")
+    for field, word in (("name", "NAME"), ("cBrandName", "VENDOR")):
+        text = safe_text(params.get(field))
+        if text:
+            parts.append(f'{word}="{text}"')
+    temps = [t for t in (as_temp(params.get("nozzleTempMin")), as_temp(params.get("nozzleTempMax")))
+             if t is not None and 150 <= t <= 350]
+    if temps:
+        parts.append(f"TEMP={int(round(sum(temps) / len(temps)))}")
+    return " ".join(parts) if len(parts) > 1 else None
+
+def gcode_error(res):
+    """None if Moonraker ran the G-code, else what went wrong in plain words."""
+    if res is None:
+        return "no answer from Moonraker"
+    if res.status_code == 200:
+        return None
+    try:
+        return str(res.json()["error"]["message"]).strip()
+    except Exception:
+        return f"Moonraker said HTTP {res.status_code}"
+
+def klipper_has(name):
+    """True if Klipper has this object, e.g. 'gcode_macro JKS_LOAD'. Re-checked every 10 minutes."""
+    now = time.time()
+    if now - _KLIPPER_OBJECTS["t"] > 600:
+        try:
+            r = requests.get(f"{MOONRAKER}/printer/objects/list", timeout=3)
+            _KLIPPER_OBJECTS.update(t=now, names=set(r.json()["result"]["objects"]))
+        except Exception:
+            pass
+    return name in _KLIPPER_OBJECTS["names"]
+
+def feed_check():
+    """(reason not to, Happy Hare status) before a load/unload. The reason is None when it is safe."""
+    if START_JOB is not None:
+        return "a print is being started", {}
+    try:
+        r = requests.get(f"{MOONRAKER}/printer/objects/query?print_stats=state&mmu=action,gate,filament,num_gates", timeout=3)
+        status = r.json()["result"]["status"]
+    except Exception:
+        return "I couldn't check whether the printer is printing", {}
+    state = (status.get("print_stats") or {}).get("state")
+    mmu = status.get("mmu") or {}
+    if state in ("printing", "paused"):
+        return f"a print is {state}", mmu
+    action = str(mmu.get("action") or "Idle")
+    if mmu and action.lower() != "idle":
+        return f"the MMU is busy ({action})", mmu
+    return None, mmu
+
+def feed_script(load, gate, temp, mmu, jks):
+    """G-code lines for the app's load/unload button, or (None, reason). gate None = the spool holder.
+    Uses JKS_LOAD / JKS_UNLOAD when JKS is installed, otherwise Happy Hare's own commands."""
+    num_gates = int(mmu.get("num_gates") or 0)
+    filament = str(mmu.get("filament") or "").lower()   # Happy Hare: "Loaded", "Unloaded" or partly loaded
+    current = mmu.get("gate")
+    t = f" TEMP={temp}" if temp else ""
+    unload = "JKS_UNLOAD" + t if jks else "MMU_UNLOAD"
+    if gate is None:
+        if num_gates:
+            return None, "the spool holder isn't one of the MMU's gates, so load it by hand"
+        if not jks:
+            return None, "there is no JKS_LOAD / JKS_UNLOAD macro to do it with"
+        return [("JKS_LOAD" + t) if load else unload], None
+    if not num_gates:
+        return None, "this printer has no Happy Hare MMU"
+    if not 0 <= gate < num_gates:
+        return None, f"the MMU only has {num_gates} gates"
+    slot = gate_to_slot(gate)
+    if load:
+        if filament == "loaded" and current == gate:
+            return None, f"{slot} (gate {gate}) is already loaded"
+        lines = [unload] if filament != "unloaded" else []   # Happy Hare won't change gate while loaded
+        lines += [f"JKS_LOAD GATE={gate}{t}"] if jks else [f"MMU_SELECT GATE={gate}", "MMU_LOAD"]
+    else:
+        if filament == "unloaded":
+            return None, "nothing is loaded in the toolhead"
+        if filament == "loaded" and current != gate:
+            return None, f"{slot} (gate {gate}) isn't the filament in the toolhead (gate {current} is)"
+        lines = [unload]
+    if temp and not jks:                                     # JKS heats and cools by itself
+        lines = [f"M109 S{temp}"] + lines + ["M104 S0"]
+    return lines, None
+
+def start_feed(slot, feed, temp_value):
+    """The app's Load / Unload button. Refuses while printing; runs in the background. True if started."""
+    if str(feed).strip() not in ("0", "1"):
+        log(f"[-] Ignoring a load/unload request with feed={feed!r}.")
+        return False
+    load = str(feed).strip() == "1"
+    what = f"{'load' if load else 'unload'} {slot or 'the spool holder'}"
+    gate = None
+    if slot and slot not in SPOOL_HOLDER_SLOTS:
+        gate = slot_to_gate(slot)
+        if gate is None or gate < 0:
+            log(f"[-] Not going to {what}: that isn't a slot I know.")
+            return False
+    temp = as_temp(temp_value)
+    temp = int(temp) if temp and 150 <= temp <= 320 else None   # 0 or missing: let Happy Hare / JKS decide
+    if not FEED_LOCK.acquire(blocking=False):
+        log(f"[!] Not going to {what}: another load/unload from the app is still running.")
+        return False
+    try:
+        why, mmu = feed_check()
+        script = None
+        if not why:
+            script, why = feed_script(load, gate, temp, mmu, klipper_has("gcode_macro JKS_LOAD"))
+    except Exception as e:
+        why = f"something went wrong checking the printer ({e})"
+    if why:
+        FEED_LOCK.release()
+        log(f"[!] Not going to {what}: {why}.")
+        return False
+
+    def run():
+        try:
+            log(f"[*] Creality Cloud asked to {what}: {' / '.join(script)}")
+            err = gcode_error(moonraker_post("/printer/gcode/script", {"script": "\n".join(script)}, timeout=900))
+            log(f"[+] Finished: {what}." if not err else f"[-] Couldn't {what}: {err}")
+        finally:
+            _CFS_PRESENCE["t"] = 0      # show the new state in the app straight away
+            FEED_LOCK.release()
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+def handle_cfs_set(params):
+    """A "set" from the app's CFS screen: load/unload, re-read RFID, or edit a slot's filament."""
+    slot = str(params.get("cId") or "").strip().upper()
+    reply = {"cId": slot} if slot else {}
+    if CFS_MODE == "off":
+        log("[*] Ignoring a CFS button from the app: cfs_mode is off in config.json.")
+        return reply
+    if "feed" in params:
+        reply["feed"] = params.get("feed")
+        if not start_feed(slot, params.get("feed"), params.get("feedStateTemp2")):
+            reply["error"] = "refused"
+        return reply
+    if "cRFIDRefresh" in params:
+        # Happy Hare has no RFID reader to ask, and a gate check moves filament, so just read the gates again.
+        log(f"[*] Re-read RFID for {slot}: nothing to scan on a Happy Hare MMU, so the slot list is just refreshed.")
+        _CFS_PRESENCE["t"] = 0
+        reply["cRFIDRefresh"] = params.get("cRFIDRefresh")
+        return reply
+    if not any(k in params for k in SLOT_EDIT_FIELDS):
+        return reply
+    if slot in SPOOL_HOLDER_SLOTS:
+        log("[-] Not saving the spool holder's filament: it isn't one of the MMU's gates.")
+        return reply
+    gates = get_mmu_gates()
+    cmd = gate_map_command(params, len(gates))
+    if not gates or not cmd:
+        log(f"[-] Not saving the filament for {slot}: " +
+            ("there is no Happy Hare MMU." if not gates else "that slot isn't one of the MMU's gates, or nothing in the edit could be used."))
+        return reply
+    err = gcode_error(send_gcode(cmd))
+    log(f"[+] Saved the filament for {slot}: {cmd}" if not err else f"[-] Happy Hare didn't save the filament for {slot}: {err}")
+    _CFS_PRESENCE["t"] = 0
+    return reply
+
+def set_auto_refill(on=None, groups=None):
+    """The app's auto refill switch / same-material groups -> Happy Hare EndlessSpool."""
+    gates = get_mmu_gates()
+    if not gates:
+        log("[*] Auto refill changed in the app, but there is no Happy Hare MMU to pass it to.")
+        return False
+    cmd = "MMU_ENDLESS_SPOOL QUIET=1"
+    if on is not None:
+        cmd += f" ENABLE={1 if on else 0}"
+    if groups is not None:
+        cmd += " GROUPS=" + ",".join(str(g) for g in endless_groups_from_app(groups, len(gates)))
+    err = gcode_error(send_gcode(cmd))
+    log(f"[+] EndlessSpool updated: {cmd}" if not err else f"[-] Happy Hare didn't change EndlessSpool: {err}")
+    _CFS_PRESENCE["t"] = 0
+    return not err
 
 def gcode_tool_usage(gcode_path):
     """(number of filaments in the slice, indexes of the ones actually used)."""
@@ -1068,23 +1304,79 @@ def fan_gcode(template, pct):
     return template.replace("{pct}", str(pct)).replace("{speed}", f"{pct / 100:.2f}")
 
 
+def printer_file_path(target):
+    """A file the app names ('/local/a.gcode', 'printbox:/local/a.gcode' or its full path on the printer)
+    as an absolute path inside the gcodes folder, or None. Nothing outside that folder, links included."""
+    root = gcodes_root()
+    if not root:
+        return None
+    t = re.sub(r"^[a-zA-Z]+:(?=/)", "", str(target or "")).strip()
+    real_root = os.path.realpath(root)
+    if os.path.isabs(t) and os.path.realpath(t).startswith(real_root + os.sep):
+        path = os.path.realpath(t)
+        return path if os.path.isfile(path) else None
+    return local_gcode_path(t)
+
+def file_in_use(rel):
+    """Why a printer file mustn't be moved or deleted right now (it is printing), or None."""
+    try:
+        st = requests.get(f"{MOONRAKER}/printer/objects/query?print_stats", timeout=3).json()
+        ps = st["result"]["status"]["print_stats"]
+    except Exception:
+        return "I couldn't check what is printing"
+    if ps.get("state") in ("printing", "paused") and ps.get("filename") == rel:
+        return "it is printing right now"
+    return None
+
+def rename_printer_file(request):
+    """Creality Print's rename (reNameGcode {"filePath": ..., "reName": "new.gcode"}). The file stays in its
+    folder and keeps its type, never replaces another file, and the file being printed is left alone."""
+    request = request if isinstance(request, dict) else {}
+    target, new = request.get("filePath"), str(request.get("reName") or "").strip()
+    path, root = printer_file_path(target), gcodes_root()
+    if not path or not root:
+        log(f"[-] Not renaming {target!r}: not a file in the printer's gcodes folder.")
+        return False
+    ext = os.path.splitext(path)[1]
+    if new and not os.path.splitext(new)[1]:
+        new += ext
+    if (not new or len(new) > 200 or new.startswith(".") or re.search(r"[/\\:\x00-\x1f]", new)
+            or os.path.splitext(new)[1].lower() != ext.lower()):
+        log(f"[-] Not renaming {target!r} to {new!r}: the new name must be a plain file name ending in {ext}.")
+        return False
+    real_root = os.path.realpath(root)
+    dest = os.path.join(os.path.dirname(path), new)
+    rel = os.path.relpath(path, real_root).replace(os.sep, "/")
+    rel_dest = os.path.relpath(dest, real_root).replace(os.sep, "/")
+    if os.path.lexists(dest):
+        log(f"[-] Not renaming '{rel}': there is already a file called '{rel_dest}'.")
+        return False
+    why = file_in_use(rel)
+    if why:
+        log(f"[-] Not renaming '{rel}': {why}.")
+        return False
+    try:
+        r = requests.post(f"{MOONRAKER}/server/files/move",
+                          json={"source": f"gcodes/{rel}", "dest": f"gcodes/{rel_dest}"}, timeout=10)
+        r.raise_for_status()
+        log(f"[+] Renamed '{rel}' to '{rel_dest}' (asked by Creality Cloud).")
+        return True
+    except Exception as e:
+        log(f"[-] Rename failed for '{rel}': {e}")
+        return False
+
 def delete_printer_file(target):
     """Creality Print's file delete (deleteLocalFiles): only files inside the gcodes folder, never the
     one being printed. Returns True when Moonraker deleted it."""
-    path = local_gcode_path(target)
+    path = printer_file_path(target)
     root = gcodes_root()
     if not path or not root:
         log(f"[-] Not deleting {target!r}: not a file in the printer's gcodes folder.")
         return False
     rel = os.path.relpath(path, os.path.realpath(root)).replace(os.sep, "/")
-    try:
-        st = requests.get(f"{MOONRAKER}/printer/objects/query?print_stats", timeout=3).json()
-        ps = st["result"]["status"]["print_stats"]
-        if ps.get("state") in ("printing", "paused") and ps.get("filename") == rel:
-            log(f"[-] Not deleting '{rel}': it is printing right now.")
-            return False
-    except Exception:
-        log(f"[-] Not deleting '{rel}': couldn't check what is printing.")
+    why = file_in_use(rel)
+    if why:
+        log(f"[-] Not deleting '{rel}': {why}.")
         return False
     try:
         r = requests.delete(f"{MOONRAKER}/server/files/gcodes/{requests.utils.quote(rel)}", timeout=10)
@@ -1248,12 +1540,20 @@ def on_message(client, userdata, msg):
                     rpc_reply.update(parsed)
                     rpc_reply["result"] = parsed
 
+                cfs_slot = str(params.get("cId") or "").strip().upper()
+                if method == "set" and ("feed" in params or slot_to_gate(cfs_slot) is not None
+                                        or cfs_slot in SPOOL_HOLDER_SLOTS):
+                    rpc_reply.update(handle_cfs_set(params))
+
                 for key, val in params.items():
                     if key not in noisy_keys:
                         log(f"[EXECUTE] {key} -> {mask(val) if key in SECRET_KEYS else repr(redact(val))}")
 
                     if key == "printId":
                         continue
+
+                    elif key == "enableSelfTest" and str(val).strip() == "-1":
+                        rpc_reply["enableSelfTest"] = -1   # -1 = leave the calibrate setting as it is
 
                     elif key == "enableSelfTest":
                         try:
@@ -1402,8 +1702,23 @@ def on_message(client, userdata, msg):
                         rpc_reply["speedMode"] = val
 
                     elif key == "deleteLocalFiles":
-                        targets = val if isinstance(val, list) else [val]
-                        rpc_reply["deleteLocalFiles"] = [t for t in targets if delete_printer_file(str(t))]
+                        targets = list(dict.fromkeys(str(t) for t in (val if isinstance(val, list) else [val])))
+                        if len(targets) > 100:
+                            log(f"[-] Deleting only the first 100 of {len(targets)} files asked for.")
+                        rpc_reply["deleteLocalFiles"] = [t for t in targets[:100] if delete_printer_file(t)]
+
+                    elif key == "reNameGcode" and method == "set":
+                        rpc_reply["reNameGcode"] = 1 if rename_printer_file(val) else 0
+
+                    elif key == "autoRefill" and method == "set":
+                        if str(val).strip() in ("0", "1"):
+                            set_auto_refill(on=str(val).strip() == "1",
+                                            groups=params.get("same_material") if "same_material" in params else None)
+                        rpc_reply["autoRefill"] = val
+
+                    elif key == "same_material" and method == "set" and "autoRefill" not in params:
+                        set_auto_refill(groups=val)
+                        rpc_reply["same_material"] = val
 
                     elif key == "excludeObjectIds":
                         ids = val if isinstance(val, list) else [x for x in re.split(r"[,\s]+", str(val)) if x]
