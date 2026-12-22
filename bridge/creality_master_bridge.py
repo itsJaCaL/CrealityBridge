@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 import json, time, requests, threading, os, sys, uuid, random, socket, subprocess, traceback, re, io, gzip, shutil, tempfile
-import ctypes, ctypes.util, ipaddress, zlib
+import ctypes, ctypes.util, ipaddress, zlib, hashlib
 from urllib.parse import urljoin, urlsplit
 import urllib3
 import paho.mqtt.client as mqtt
@@ -654,14 +654,242 @@ def get_web_file_array(page_num_1based, origin=0):
         safe_name = sanitize_filename(f.get("path", ""))
         fsize = int(f.get("size", 0))
         fdate = int(f.get("modified", 0))
+        # Picture for the app: a Creality Cloud link once uploaded, else "" (it is uploaded in the background).
+        thumb = cloud_thumbnail(f.get("path", ""), f.get("modified", 0), f.get("size", 0))
         result.append({
             # The app sends "path" back verbatim as opGcodeFile when you press print,
             # so it must be the full path, not just the folder.
             "address": "", "path": f"{path_prefix}/{safe_name}", "name": safe_name, "fileName": safe_name,
             "size": fsize, "file_size": fsize, "time": fdate, "file_create_time": fdate,
-            "thumbnail": "", "isSelect": False
+            "thumbnail": thumb, "cxy_thumbnail": thumb, "preview": thumb, "isSelect": False
         })
     return result
+
+# --- PRINT PREVIEWS (thumbnails) ---
+# The Creality app can only show pictures hosted by Creality Cloud. For each G-code file the bridge takes the
+# largest PNG thumbnail Moonraker found in it, asks the cloud where to put it (localPrint), uploads it, and then
+# sends the picture's link with the file list and the print status. Everything runs in one background thread,
+# so a slow or failed upload never holds up a print or a reply. Pictures are remembered by MD5 in
+# thumb_cache.json, so the same picture is never uploaded twice.
+THUMB_CACHE_PATH = os.path.join(BASE_DIR, "thumb_cache.json")
+THUMB_API = "https://api.crealitycloud.com/api/cxy/v2/device/user/localPrint"
+THUMB_MAX_BYTES = 2 * MB
+THUMB_CACHE_MAX = 300          # pictures (and files) remembered; the oldest are forgotten first
+THUMB_RETRY_SECONDS = 600      # a file whose upload failed is tried again after this long
+THUMB_PAUSE_SECONDS = 1800     # after the cloud refuses the sign-in key, no uploads for this long
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+THUMB_LOCK = threading.Lock()
+THUMBS = {"files": {}, "urls": {}}   # files: {path: {modified, size, md5}}, urls: {md5: link}
+THUMB_STATE = {"loaded": False, "queue": None, "queued": set(), "failed": {}, "paused_until": 0, "said": set()}
+
+class ThumbnailError(Exception):
+    pass
+
+class ThumbnailsPaused(ThumbnailError):
+    pass  # already explained once in the log
+
+def thumb_say_once(key, msg):
+    """Log a problem the first time only, so a missing sign-in doesn't fill the log."""
+    if key not in THUMB_STATE["said"]:
+        THUMB_STATE["said"].add(key)
+        log(msg)
+
+def load_thumb_cache():
+    with THUMB_LOCK:
+        if THUMB_STATE["loaded"]:
+            return
+        THUMB_STATE["loaded"] = True
+        try:
+            with open(THUMB_CACHE_PATH, "r") as tf:
+                saved = json.load(tf)
+            for part in ("files", "urls"):
+                if isinstance(saved.get(part), dict):
+                    THUMBS[part] = saved[part]
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log(f"[-] Print previews: could not read {os.path.basename(THUMB_CACHE_PATH)} ({e}); starting afresh.")
+
+def save_thumb_cache():
+    with THUMB_LOCK:
+        for part in ("files", "urls"):
+            while len(THUMBS[part]) > THUMB_CACHE_MAX:
+                THUMBS[part].pop(next(iter(THUMBS[part])))
+        data = json.dumps(THUMBS)
+    try:
+        tmp = THUMB_CACHE_PATH + ".tmp"
+        with open(tmp, "w") as tf:
+            tf.write(data)
+        os.replace(tmp, THUMB_CACHE_PATH)
+    except Exception as e:
+        log(f"[-] Print previews: could not save {os.path.basename(THUMB_CACHE_PATH)} ({e}).")
+
+def cloud_thumbnail(path, modified=None, size=None):
+    """Creality Cloud link for this G-code file's picture, or "" if there isn't one yet.
+    Never waits: when the picture is unknown or the file changed, it is queued for upload."""
+    path = sanitize_filename(path)
+    if not path:
+        return ""
+    load_thumb_cache()
+    with THUMB_LOCK:
+        known = THUMBS["files"].get(path)
+        url = THUMBS["urls"].get(known.get("md5", "")) if known else None
+    changed = known is None or (modified is not None and known.get("modified") != modified) or \
+        (size is not None and known.get("size") != size)
+    if changed or (known.get("md5") and not url):
+        queue_thumbnail(path)
+    return "" if changed else (url or "")
+
+def print_thumbnail(filename):
+    """Picture link for the file being printed. Each new print checks the file again, in case it was
+    re-sliced under the same name (an unchanged picture is matched by MD5, not uploaded again)."""
+    path = sanitize_filename(filename)
+    if not path:
+        return ""
+    if THUMB_STATE.get("printing") != path:
+        THUMB_STATE["printing"] = path
+        load_thumb_cache()
+        queue_thumbnail(path)
+    return cloud_thumbnail(path)
+
+def thumb_due(path):
+    """False while a recent failure for this file is still waiting out THUMB_RETRY_SECONDS."""
+    return time.time() - THUMB_STATE["failed"].get(path, 0) >= THUMB_RETRY_SECONDS
+
+def queue_thumbnail(path):
+    if not thumb_due(path):
+        return
+    with THUMB_LOCK:
+        if path in THUMB_STATE["queued"]:
+            return
+        if THUMB_STATE["queue"] is None:
+            import queue
+            THUMB_STATE["queue"] = queue.Queue(maxsize=32)
+            threading.Thread(target=thumbnail_worker, name="thumbnails", daemon=True).start()
+        try:
+            THUMB_STATE["queue"].put_nowait(path)
+            THUMB_STATE["queued"].add(path)
+        except Exception:
+            pass  # queue full: it is asked for again next time the file is listed
+
+def thumbnail_worker():
+    while True:
+        path = THUMB_STATE["queue"].get()
+        try:
+            make_thumbnail(path)
+            THUMB_STATE["failed"].pop(path, None)
+        except ThumbnailsPaused:
+            THUMB_STATE["failed"][path] = time.time()
+        except ThumbnailError as e:
+            THUMB_STATE["failed"][path] = time.time()
+            log(f"[-] Print preview for '{path}' not uploaded: {e}. The print is not affected.")
+        except Exception as e:
+            THUMB_STATE["failed"][path] = time.time()
+            log(f"[-] Print preview for '{path}' not uploaded ({type(e).__name__}: {redact_url_in(e)}). The print is not affected.")
+        finally:
+            with THUMB_LOCK:
+                THUMB_STATE["queued"].discard(path)
+
+def pick_thumbnail(meta):
+    """Moonraker file metadata -> the largest PNG thumbnail's relative_path, or None."""
+    best = None
+    for t in (meta or {}).get("thumbnails") or []:
+        rel = str(t.get("relative_path") or "")
+        if not rel.lower().endswith(".png"):
+            continue
+        area = int(t.get("width") or 0) * int(t.get("height") or 0)
+        if best is None or area > best[0]:
+            best = (area, rel)
+    return best[1] if best else None
+
+def make_thumbnail(path):
+    """Read the file's picture from Moonraker and make sure Creality Cloud has it."""
+    res = requests.get(f"{MOONRAKER}/server/files/metadata", params={"filename": path}, timeout=5)
+    if res.status_code != 200:
+        raise ThumbnailError(f"Moonraker has no details for this file (HTTP {res.status_code})")
+    meta = res.json().get("result") or {}
+    entry = {"modified": meta.get("modified"), "size": meta.get("size"), "md5": ""}
+    rel = pick_thumbnail(meta)
+    if rel:
+        folder = os.path.dirname(path)
+        png_path = f"{folder}/{rel}" if folder else rel
+        img = requests.get(f"{MOONRAKER}/server/files/gcodes/{png_path}", timeout=5)
+        if img.status_code != 200:
+            raise ThumbnailError(f"Moonraker could not send the picture (HTTP {img.status_code})")
+        png = img.content
+        if len(png) > THUMB_MAX_BYTES:
+            raise ThumbnailError(f"the picture is too big ({len(png) // 1024} KB)")
+        if not png.startswith(PNG_SIGNATURE):
+            raise ThumbnailError("the picture is not a PNG file")
+        entry["md5"] = hashlib.md5(png).hexdigest()
+        with THUMB_LOCK:
+            url = THUMBS["urls"].get(entry["md5"])
+        if not url:
+            url = upload_thumbnail(png, entry["md5"], os.path.basename(path))
+            with THUMB_LOCK:
+                THUMBS["urls"][entry["md5"]] = url
+            log(f"[+] Print preview uploaded for '{path}'.")
+    else:
+        thumb_say_once("none:" + path, f"[*] '{path}' has no picture in it, so the app will show a blank preview. "
+                                       "Turn on G-code thumbnails in your slicer to get one.")
+    with THUMB_LOCK:
+        THUMBS["files"].pop(path, None)
+        THUMBS["files"][path] = entry
+    save_thumb_cache()
+
+def cloud_headers(token):
+    req_id = "Raspberry" + str(int(time.time()) % 10000) + "10" + str(int(random.random() * 89999 + 10000))
+    return {"Content-Type": "application/json", "__CXY_JWTOKEN_": token, "__CXY_OS_VER_": "v0.0.1",
+            "_CXY_OS_LANG_": "1", "__CXY_PLATFORM_": "5", "__CXY_DUID_": "234",
+            "__CXY_APP_ID_": "creality_model", "__CXY_REQUESTID_": req_id}
+
+def oss_host_ok(host):
+    """The upload site must be plain https on Creality's Aliyun storage, nothing else."""
+    try:
+        u = urlsplit(host)
+        return (u.scheme == "https" and u.hostname and not u.username and u.port in (None, 443)
+                and not u.query and not u.fragment and u.path in ("", "/")
+                and (u.hostname.endswith(".aliyuncs.com") or site_in(u.hostname, KNOWN_DOWNLOAD_SITES)))
+    except ValueError:
+        return False
+
+def upload_thumbnail(png, md5, file_name):
+    """Upload one PNG to Creality Cloud and return its public link."""
+    if time.time() < THUMB_STATE["paused_until"]:
+        raise ThumbnailsPaused("the cloud refused the sign-in key a short while ago")
+    token = ACTIVE_JWT_TOKEN or JWT_TOKEN
+    if not token:
+        raise ThumbnailError("this bridge has no Creality Cloud sign-in key (run creality_login.py)")
+    body = {"printer": {"internalName": "", "name": PRINTER_MODEL, "type": 1},
+            # Same file name -> same id, as the stock firmware does.
+            "localPrintId": hashlib.sha256(file_name.encode("utf-8")).hexdigest()[:24],
+            "fileName": file_name, "thumbnailMd5": md5, "type": 1}
+    res = requests.post(THUMB_API, data=json.dumps(body), headers=cloud_headers(token), timeout=15)
+    try:
+        reply = res.json()
+    except ValueError:
+        raise ThumbnailError(f"the cloud sent an unreadable answer (HTTP {res.status_code})")
+    if res.status_code not in (200, 201) or reply.get("code") != 0:
+        if reply.get("code") == 4 or "token" in str(reply.get("msg", "")).lower():
+            THUMB_STATE["paused_until"] = time.time() + THUMB_PAUSE_SECONDS
+            thumb_say_once("token", "[!] Print previews: Creality Cloud refused the saved sign-in key (it has probably "
+                                    f"expired). To fix it, run: python3 {os.path.join(BASE_DIR, 'creality_login.py')} "
+                                    f"--config {CONFIG_PATH}")
+        raise ThumbnailError(f"the cloud said no (code={reply.get('code')} msg={reply.get('msg')!r})")
+    policy = (reply.get("result") or {}).get("uploadPolicy") or {}
+    pol = {str(k).lower(): v for k, v in policy.items()}
+    host, key = str(pol.get("host") or ""), str(pol.get("key") or "")
+    if not oss_host_ok(host):
+        raise ThumbnailError(f"the cloud gave an unexpected upload site ({safe_url(host)})")
+    if not key or key.startswith("/") or ".." in key.split("/") or "?" in key or "#" in key:
+        raise ThumbnailError("the cloud gave an unexpected file name for the picture")
+    fields = {"key": key, "OSSAccessKeyId": pol.get("ossaccesskeyid", ""), "policy": pol.get("policy", ""),
+              "Signature": pol.get("signature", ""), "callback": pol.get("callback", "")}
+    up = requests.post(host, data={k: str(v) for k, v in fields.items()}, timeout=15,
+                       files={"file": ("preview.png", png, "image/png")})
+    if not 200 <= up.status_code < 300:
+        raise ThumbnailError(f"the picture store said no (HTTP {up.status_code})")
+    return host.rstrip("/") + "/" + key
 
 def import_cloud_device():
     """Refresh tb_token from the saved key. Returns False only if the cloud couldn't be reached."""
@@ -1855,6 +2083,8 @@ def main():
                     "led_state": CURRENT_LED_STATE,
                     "video": 1 if VIDEO_ENABLED else 0
                 }
+                thumb = print_thumbnail(safe_file) if safe_file else ""
+                attr_payload.update({"printFileImg": thumb, "cxy_thumbnail": thumb})
                 attr_payload.update(cfs_presence())
                 attr_payload.update({"caseFanPct": FAN_STATE["caseFanPct"], "auxiliaryFanPct": FAN_STATE["auxiliaryFanPct"],
                                      "speedMode": FAN_STATE["speedMode"], "videoElapse": FAN_STATE["videoElapse"],

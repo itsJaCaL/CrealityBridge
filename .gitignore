@@ -5,6 +5,7 @@ __pycache__/
 bridge/config.json
 bridge/config.json.*
 bridge/state_cache.json
+bridge/thumb_cache.json
 bridge/.cc_dl_*
 video-relay/video_config.json
 video-relay/token_cache.json
