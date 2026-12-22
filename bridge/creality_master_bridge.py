@@ -655,14 +655,20 @@ def get_web_file_array(page_num_1based, origin=0):
         fsize = int(f.get("size", 0))
         fdate = int(f.get("modified", 0))
         # Picture for the app: a Creality Cloud link once uploaded, else "" (it is uploaded in the background).
+        # Like Creality's own printers, the link goes in cxy_thumbnail, and thumbnail/preview hold the printer-side
+        # name of the picture (the app seems to use them only to know there is one).
         thumb = cloud_thumbnail(f.get("path", ""), f.get("modified", 0), f.get("size", 0))
-        result.append({
+        local_pic = f"/mnt/UDISK/creality/local_gcode/original/{os.path.splitext(os.path.basename(safe_name))[0]}.png" if thumb else ""
+        row = {
             # The app sends "path" back verbatim as opGcodeFile when you press print,
             # so it must be the full path, not just the folder.
             "address": "", "path": f"{path_prefix}/{safe_name}", "name": safe_name, "fileName": safe_name,
-            "size": fsize, "file_size": fsize, "time": fdate, "file_create_time": fdate,
-            "thumbnail": thumb, "cxy_thumbnail": thumb, "preview": thumb, "isSelect": False
-        })
+            "size": fsize, "file_size": fsize, "time": fdate, "file_create_time": fdate, "create_time": fdate,
+            "custom_types": 1, "thumbnail": local_pic, "preview": local_pic, "isSelect": False
+        }
+        if thumb:
+            row["cxy_thumbnail"] = thumb
+        result.append(row)
     return result
 
 # --- PRINT PREVIEWS (thumbnails) ---
@@ -1514,6 +1520,10 @@ def on_message(client, userdata, msg):
                         f_arr = get_web_file_array(val, 0)
                         rpc_reply["pFileList"] = f_arr
                         rpc_reply["result"] = f_arr
+                        # Creality's own printers also publish the page as an attribute, with page counts.
+                        pages = {"page_size": len(f_arr), "total_page": max(1, -(-len(get_clean_moonraker_files()) // 10))}
+                        rpc_reply.update(pages)
+                        client.publish("v1/devices/me/attributes", json.dumps(dict(pFileList=f_arr, **pages)))
 
                     elif key == "uFileList":
                         f_arr = get_web_file_array(val, 1)

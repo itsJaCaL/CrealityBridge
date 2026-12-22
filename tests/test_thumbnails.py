@@ -233,8 +233,19 @@ class Thumbnails(unittest.TestCase):
         with mock.patch.object(bridge, "get_clean_moonraker_files", return_value=files):
             bridge.get_web_file_array(1)
             row = bridge.get_web_file_array(1)[0]
-        for k in ("thumbnail", "cxy_thumbnail", "preview"):
-            self.assertEqual(row[k], OSS + "/" + KEY)
+        self.assertEqual(row["cxy_thumbnail"], OSS + "/" + KEY)
+        self.assertEqual(row["thumbnail"], "/mnt/UDISK/creality/local_gcode/original/cube.png")
+        self.assertEqual(row["preview"], row["thumbnail"])
+
+    def test_file_list_without_picture(self):
+        self.web.meta = {"modified": 1.0, "size": 5, "thumbnails": []}
+        files = [{"path": "sub/plain.gcode", "modified": 1.0, "size": 5}]
+        with mock.patch.object(bridge, "get_clean_moonraker_files", return_value=files):
+            bridge.get_web_file_array(1)
+            row = bridge.get_web_file_array(1)[0]
+        self.assertEqual((row["thumbnail"], row["preview"]), ("", ""))
+        self.assertNotIn("cxy_thumbnail", row)
+        self.assertEqual(row["path"], "/local/sub/plain.gcode")
 
 
 class WorkerThread(unittest.TestCase):
