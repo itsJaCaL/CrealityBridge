@@ -101,6 +101,42 @@ The interactive installer will ask you for:
 > for hours or don't match the system's libraries. Expect the video step to take several minutes on a
 > Pi 3. Tested on Raspberry Pi OS Bookworm.
 
+### On a rooted Sonic Pad or Nebula Pad with Creality's own system
+
+`install.sh` needs systemd and apt, and Creality's system has neither. Use `install_pad.py` instead. You run it on your
+**PC**, on the same network. It needs Python 3.8 or newer and ssh there (Windows 11 has ssh).
+
+> Early version: only tested on a PC with a made-up pad, not on a real one yet.
+
+1. Switch root on, on the pad's screen: **Configure > Other settings > Root account**. Write down the password.
+2. Do Step 1 above, in the Creality Cloud app.
+3. Download this repository on the PC, open a terminal in its folder, and run it with the pad's address:
+
+```
+python install_pad.py 192.168.1.50
+```
+
+It finds the printer on the pad (it asks when there is more than one), signs you in on the PC, and sends only the tokens
+to the pad. Run it again to update: your settings and sign-in stay. If the new version does not start, the old one goes back.
+
+```
+python install_pad.py 192.168.1.50 --check
+python install_pad.py 192.168.1.50 --remove
+```
+
+**Without a PC**, in PuTTY or another ssh window on the pad itself (these need Python 3.7 on it, no git):
+
+```
+C=$(find /usr /etc/ssl -name cacert.pem 2>/dev/null | head -n 1); [ -n "$C" ] && export SSL_CERT_FILE=$C
+python3 -c "import urllib.request as u,zipfile,io; zipfile.ZipFile(io.BytesIO(u.urlopen('https://github.com/itsJaCaL/CrealityBridge/archive/main.zip').read())).extractall('/mnt/UDISK/jks-get')"
+cd /mnt/UDISK && python3 jks-get/CrealityBridge-main/install_pad.py here
+```
+
+The first line looks for a certificate list on the pad, so the download can be checked. `/mnt/UDISK/jks-get` can go afterwards.
+
+No video on the pad itself, and no file pictures in the app. A firmware update or factory reset can remove the bridge: run
+it again. A Sonic Pad with Debian on it uses `install.sh`.
+
 ## 🔄 Updating
 
 ```

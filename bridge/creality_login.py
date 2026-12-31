@@ -322,6 +322,7 @@ def main():
     ap.add_argument("--device-id", help="numeric device id; skips printer discovery")
     ap.add_argument("--model", help="model string sent to the cloud (default: printer_model from config.json)")
     ap.add_argument("--no-restart-hint", action="store_true", help=argparse.SUPPRESS)  # used by install.sh
+    ap.add_argument("--mac", help=argparse.SUPPRESS)  # used by install_pad.py: the pad's, because this runs on the PC
     args = ap.parse_args()
 
     cfg = {}
@@ -334,7 +335,7 @@ def main():
             return 1
     model = args.model or cfg.get("printer_model") or "Ender-3 S1 Pro"
     want_name = (args.printer_name or cfg.get("printer_name") or "").strip().lower()
-    mac = uuid.UUID(int=uuid.getnode()).hex[-12:].upper()
+    mac = args.mac or uuid.UUID(int=uuid.getnode()).hex[-12:].upper()
 
     duid = str(uuid.uuid4())
     use_browser = args.browser
