@@ -33,6 +33,7 @@ import getpass
 import json
 import os
 import platform
+import re
 import shutil
 import sys
 import time
@@ -204,7 +205,9 @@ def ask_browser_code():
 
 
 def list_printers(uid, token, duid):
-    # The sending-prints list first; if that is empty, the list the Workbench beta page uses.
+    printers = []
+    # The sending-prints list, and the one the Workbench beta page uses. A printer can be in only one of them:
+    # a new Raspberry Pi that was never online may be missing from the first.
     sources = (
         ("/api/rest/print/cluster/ctl/getAvailableDevices", {"page": 1, "pageSize": 50, "includeMatched": True}),
         ("/api/rest/print/cluster/devices/getUnGroupDevices", {"page": 1, "pageSize": 50}),
@@ -215,11 +218,29 @@ def list_printers(uid, token, duid):
         except Exception as exc:
             print(f"    ({path.rsplit('/', 1)[-1]}: {exc})")
             continue
-        raw, printers = _parse_printers(result)
-        print(f"    ({path.rsplit('/', 1)[-1]}: {raw} entries, {len(printers)} usable)")
-        if printers:
-            return printers
-    return []
+        raw, found = _parse_printers(result)
+        print(f"    ({path.rsplit('/', 1)[-1]}: {raw} entries, {len(found)} usable)")
+        for p in found:
+            if not any(p["ids"] & q["ids"] for q in printers):
+                printers.append(p)
+    return printers
+
+
+def ask_key():
+    """The key file of one printer, for when it is not in the lists. '' = never mind."""
+    print()
+    print("  1. Open www.crealitycloud.com in a browser, sign in, and open the Raspberry Pi printer there.")
+    print("  2. Press Download Key File, and open that .tk file with Notepad.")
+    print("  3. Copy all of it and paste it here. It stays hidden. Only Enter = stop.")
+    print()
+    while True:
+        text = getpass.getpass("Key: ").strip()
+        if not text:
+            return ""
+        key = re.search(r"eyJ[\w-]*\.[\w-]+\.[\w-]+", text)
+        if key:
+            return key.group(0)
+        print("That is not a whole key file. Copy all of the .tk file and try again, or press Enter to stop.")
 
 
 def _parse_printers(result):
@@ -247,7 +268,8 @@ def _parse_printers(result):
             if it.get(k):
                 name = str(it[k])
                 break
-        printers.append({"name": name or "(unnamed)", "id": nid, "model": str(it.get("model") or "")})
+        printers.append({"name": name or "(unnamed)", "id": nid, "model": str(it.get("model") or ""),
+                         "ids": {str(v).strip() for v in (it.get("oldId"), it.get("deviceId")) if v}})
     return len(items), printers
 
 
@@ -338,15 +360,23 @@ def main():
     mac = args.mac or uuid.UUID(int=uuid.getnode()).hex[-12:].upper()
 
     duid = str(uuid.uuid4())
-    use_browser = args.browser
+    use_browser, jwt = args.browser, ""
     if not use_browser and not args.email:
         print("How do you want to sign in to Creality Cloud?")
         print("  [1] Web browser  (Google, Apple, Facebook, X or email; works over SSH)")
         print("  [2] Email and password typed here")
-        use_browser = input("Choose 1 or 2 [1]: ").strip() in ("", "1")
+        print("  [3] No sign-in: paste the printer's .tk key file")
+        way = input("Choose 1, 2 or 3 [1]: ").strip()
+        use_browser = way in ("", "1")
+        if way == "3":
+            jwt = ask_key()
+            if not jwt:
+                return 2
 
     try:
-        if use_browser:
+        if jwt:
+            pass
+        elif use_browser:
             code = ask_browser_code()
             print("[*] Signing in...")
             uid, token = browser_login(code, duid)
@@ -356,38 +386,46 @@ def main():
             print("[*] Signing in...")
             uid, token = login(email, password, duid)
             password = ""
-        print("[+] Signed in.")
+        if not jwt:
+            print("[+] Signed in.")
 
         dev_id = (args.device_id or "").strip()
-        if not dev_id:
+        if not dev_id and not jwt:
             printers = list_printers(uid, token, duid)
             if not printers:
                 print("[-] No printers found on this account. Add the device in the Creality Cloud app first")
-                print("    (Workbench > + > Raspberry Pi), or pass --device-id.")
-                print("    If the device is already there, re-run the installer and choose the .tk key file option:")
-                print("    open the Raspberry Pi device on the website and use Download Key File.")
-                return 2
+                print("    (Workbench > + > Raspberry Pi). If it is already there, use its key file:")
+            chosen = None
             matches = [p for p in printers if want_name and p["name"].strip().lower() == want_name]
             if len(matches) == 1:
                 chosen = matches[0]
                 print(f"[+] Matched printer '{chosen['name']}'.")
-            elif len(printers) == 1:
+            elif len(printers) == 1 and not want_name:
                 chosen = printers[0]
                 print(f"[+] Only one printer on the account: '{chosen['name']}'.")
-            else:
+            elif printers:
                 print("\nPrinters on your account:")
                 for n, p in enumerate(printers, 1):
                     print(f"  [{n}] {p['name']}  {('(' + p['model'] + ')') if p['model'] else ''}")
+                print("  [0] It is not in this list: paste its key file")
                 while True:
                     raw = input("Which one is this bridge for? Enter its number: ").strip()
+                    if raw == "0":
+                        break
                     if raw.isdigit() and 1 <= int(raw) <= len(printers):
                         chosen = printers[int(raw) - 1]
                         break
                     print("Please enter one of the numbers listed.")
-            dev_id = chosen["id"]
+            if chosen:
+                dev_id = chosen["id"]
+            else:
+                jwt = ask_key()
+                if not jwt:
+                    return 2
 
-        print("[*] Fetching the printer's key...")
-        jwt = get_key_jwt(uid, token, duid, dev_id)
+        if not jwt:
+            print("[*] Fetching the printer's key...")
+            jwt = get_key_jwt(uid, token, duid, dev_id)
         days = jwt_expiry_days(jwt)
         if days is not None:
             print(f"[+] Got a key (valid about {days:.0f} days; only needed to provision).")

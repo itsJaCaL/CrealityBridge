@@ -72,6 +72,9 @@ fetches its key automatically. You pick how to sign in:
 Your password is never saved; only the tokens are written to `config.json`.
 
 > Prefer the old way? Choose option 2 in the installer to paste a `.tk` key file instead.
+>
+> Is your printer **not in the list** after signing in? Don't pick another one. Answer `0` and paste its key file: on the
+> Creality Cloud website, open the Raspberry Pi printer and press **Download Key File**.
 
 ### Step 2: Run the Installer
 
