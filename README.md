@@ -109,7 +109,7 @@ The interactive installer will ask you for:
 `install.sh` needs systemd and apt, and Creality's system has neither. Use `install_pad.py` instead. You run it on your
 **PC**, on the same network. It needs Python 3.8 or newer and ssh there (Windows 11 has ssh).
 
-> Early version: only tested on a PC with a made-up pad, not on a real one yet.
+> Early version: it runs on one real Sonic Pad so far.
 
 1. Switch root on, on the pad's screen: **Configure > Other settings > Root account**. Write down the password.
 2. Do Step 1 above, in the Creality Cloud app.

@@ -14,7 +14,7 @@ Configure > Other settings > Root account. Your PC's own ssh asks for the passwo
 The sign-in to Creality Cloud happens where you run this. Only the tokens go to the pad. No video: use a remote video relay for that.
 A pad with Debian on it uses install.sh instead.
 
-STATUS: tested on a PC only, not on a real pad yet.
+STATUS: runs on one real Sonic Pad so far.
 """
 import argparse
 import hashlib

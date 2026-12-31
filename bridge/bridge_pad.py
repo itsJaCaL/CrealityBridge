@@ -7,7 +7,7 @@ and runs it. Nothing is compiled or downloaded on the pad.
     python3 bridge_pad.py remove  --service procd                 also deletes the sign-in
     python3 bridge_pad.py run                                     what the service does
 
-STATUS: tested on a PC only, not on a real pad yet.
+STATUS: runs on one real Sonic Pad so far.
 """
 import argparse
 import json
