@@ -3,6 +3,7 @@ Nothing is sent to Creality: the sign-in is faked and the broker is this compute
 
 Run (Linux or WSL):  python3 tests/test_pad_install.py
 """
+import ast
 import builtins
 import http.server
 import io
@@ -179,6 +180,25 @@ class Pad(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("this pad itself, 127.0.0.1", out)
         self.assertTrue(self.running())
+
+    def test_packages_are_tried_before_the_sign_in(self):
+        broken = {k: v for k, v in FILES.items() if not k.startswith("site/idna")}
+        broken["site/idna/__init__.py"] = b"import not_there_at_all"
+        ip.parts = lambda: broken
+        os.environ["SSH_CONNECTION"] = "10.0.0.9 5000 127.0.0.1 22"
+        try:
+            code, out = self.go(host="here")        # no answers: it must stop before the first question
+        finally:
+            del os.environ["SSH_CONNECTION"]
+        self.assertEqual(code, 1, out)
+        self.assertIn("not_there_at_all", out)
+        self.assertFalse(os.path.exists(self.top))
+
+    def test_python_37_has_everything(self):
+        self.assertIn("site/typing_extensions.py", FILES)
+        for name, data in FILES.items():
+            if name.endswith(".py"):
+                ast.parse(data, name, feature_version=(3, 7))
 
     def test_other_bridge_is_left_alone(self):
         os.makedirs(self.top)

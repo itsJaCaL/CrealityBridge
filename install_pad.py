@@ -53,6 +53,9 @@ PARTS = (
      '3e4d1f6587322d2788836a99c69062fbb091331ec940e02d12d179c1d53e25fc'),
     ('c4/cb/00451c3cf31790287768bb12c6bec834f5d292eaf3022afc88e14b8afc94/paho_mqtt-2.1.0-py3-none-any.whl',
      '6db9ba9b34ed5bc6b6e3812718c7e06e2fd7444540df2455d2c51bd58808feee'),
+    # paho needs this one on Python 3.7 only, which is what a Sonic Pad has
+    ('ec/6b/63cc3df74987c36fe26157ee12e09e8f9db4de771e0f3404263117e75b95/typing_extensions-4.7.1-py3-none-any.whl',
+     '440d5dd3af93b060174bf433bccd69b0babc3b15b1a8dca43789fd7f61514b36'),
 )
 MORE = ''                                       # only for the tests: more options for bridge_pad.py
 MODELS = ('K2 Plus', 'K2 Pro', 'K2', 'Creality Hi', 'SPARKX i7', 'K1 Max', 'K1C', 'K1', 'Ender-3 V3 KE', 'Ender-3 V3', 'Ender-3 S1 Pro')
@@ -232,6 +235,26 @@ def parts():
     return files
 
 
+def try_out(files):
+    """On the pad itself: do the packages work with its Python? Better to know that before the sign-in."""
+    folder = tempfile.mkdtemp(prefix='bridge-')
+    try:
+        for name, data in files.items():
+            path = os.path.join(folder, name)
+            if not os.path.realpath(path).startswith(os.path.realpath(folder) + os.sep):
+                raise Stop('a package has a strange file name in it, so nothing was used.')
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'wb') as f:
+                f.write(data)
+        r = subprocess.run([sys.executable, '-c', 'import ssl, ctypes.util, requests, urllib3, certifi, paho.mqtt.client'], cwd=folder,
+                           env=dict(os.environ, PYTHONPATH=os.path.join(folder, 'site')), stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    finally:
+        shutil.rmtree(folder, True)
+    if r.returncode:
+        raise Stop("this pad's Python can't run the bridge: %s. Nothing was changed."
+                   % (r.stdout.decode('utf-8', 'replace').strip().splitlines() or ['?'])[-1])
+
+
 def bundle(config, files):
     files = dict(files)
     for n in SEND:
@@ -334,6 +357,8 @@ def go(a):
         raise Stop('the config.json on the pad is damaged. Fix it, or use --remove first.')
     say('Getting the Python packages...')
     files = parts()
+    if here:
+        try_out(files)
     config = settings(old, port)
     if not (signed_in(config) and yes('It is signed in to Creality Cloud already. Keep that?')):
         say()
